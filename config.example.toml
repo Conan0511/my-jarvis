@@ -55,3 +55,16 @@ directories = ["skills", "~/.myjarvis/skills"]
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
 # enabled = false
 servers = []
+
+[server]
+host = "127.0.0.1"
+port = 8765
+
+[scheduler]
+# Enable background cron jobs while `jarvis serve` or `jarvis gui` is running
+enabled = true
+# Daily morning briefing cron (minute hour day month day_of_week)
+morning_digest_cron = "0 8 * * *"
+# Topics to pull from your local RAG & memories in the morning briefing
+digest_topics = ["priorities", "todo", "goals"]
+jobs = []

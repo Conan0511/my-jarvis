@@ -37,3 +37,13 @@ directories = ["skills", "~/.myjarvis/skills"]
 
 [mcp]
 servers = []
+
+[server]
+host = "127.0.0.1"
+port = 8765
+
+[scheduler]
+enabled = true
+morning_digest_cron = "0 8 * * *"
+digest_topics = ["priorities", "todo", "goals"]
+jobs = []

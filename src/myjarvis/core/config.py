@@ -91,6 +91,26 @@ class MCPConfig(BaseModel):
     servers: list[MCPServerConfig] = Field(default_factory=list)
 
 
+class ServerConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = Field(default=8765, ge=1, le=65535)
+
+
+class ScheduledJobConfig(BaseModel):
+    name: str
+    cron: str
+    prompt: str
+    skill: str | None = None
+    enabled: bool = True
+
+
+class SchedulerConfig(BaseModel):
+    enabled: bool = True
+    morning_digest_cron: str = "0 8 * * *"
+    digest_topics: list[str] = Field(default_factory=lambda: ["priorities", "todo", "goals"])
+    jobs: list[ScheduledJobConfig] = Field(default_factory=list)
+
+
 class JarvisConfig(BaseModel):
     local: LocalModelConfig = Field(default_factory=LocalModelConfig)
     cloud: CloudModelConfig = Field(default_factory=CloudModelConfig)
@@ -100,6 +120,8 @@ class JarvisConfig(BaseModel):
     rag: RAGConfig = Field(default_factory=RAGConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     config_path: Path | None = Field(default=None, exclude=True)
 
     def resolved_allowed_paths(self, base_dir: Path | None = None) -> list[Path]:

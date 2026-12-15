@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 import time
+import webbrowser
 from pathlib import Path
 
 import typer
+import uvicorn
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -21,6 +24,8 @@ from myjarvis.mcp.manager import MCPManager
 from myjarvis.memory.db import Database
 from myjarvis.memory.rag import LocalRAG
 from myjarvis.memory.store import MemoryStore, SessionStore
+from myjarvis.scheduler.digest import BriefingStore, generate_morning_digest
+from myjarvis.server.app import create_app
 from myjarvis.skills.catalog import SkillCatalog
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 
@@ -125,7 +130,7 @@ async def _run_turn(
             response_text = "".join(collected)
             all_messages = list(result.all_messages())
             new_messages = list(result.new_messages())
-            usage = result.usage()
+            usage = result.usage
     except Exception as exc:
         console.print(_format_connection_hint(cfg, exc))
         raise typer.Exit(code=1) from exc
@@ -710,6 +715,94 @@ def doctor(
         console.print(
             "[dim]Installed local models:[/dim] " + ", ".join(status.available_models)
         )
+
+
+@app.command()
+def digest(
+    fresh: bool = typer.Option(False, "--fresh", "-f", help="Generate a brand-new briefing now."),
+    focus: str | None = typer.Option(None, "--focus", help="Optional extra focus topic for today."),
+    list_all: bool = typer.Option(False, "--list", "-l", help="List previously saved briefings."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """View or generate your local-first Morning Briefing."""
+    cfg = load_config(config_path)
+    db = _open_db(cfg)
+    store = BriefingStore(db)
+
+    if list_all:
+        items = store.list_recent(limit=20)
+        if not items:
+            console.print("[dim]No briefings generated yet. Run `jarvis digest --fresh`.[/dim]")
+            return
+        table = Table(title="Saved Briefings", header_style="bold cyan")
+        table.add_column("ID", style="dim")
+        table.add_column("Job")
+        table.add_column("Title")
+        table.add_column("Model", style="dim")
+        table.add_column("Created", style="dim")
+        for item in items:
+            table.add_row(str(item.id), item.job_name, item.title, item.model_name, item.created_at)
+        console.print(table)
+        return
+
+    briefing = None if fresh else store.latest("morning_digest")
+    if briefing is None:
+        console.print("[dim]Generating fresh Morning Briefing locally...[/dim]")
+        try:
+            briefing = asyncio.run(generate_morning_digest(cfg, db, extra_focus=focus))
+        except Exception as exc:
+            console.print(_format_connection_hint(cfg, exc))
+            raise typer.Exit(code=1) from exc
+
+    console.print(
+        Panel(
+            Markdown(briefing.content),
+            title=f"{briefing.title} ({briefing.model_name})",
+            border_style="green",
+        )
+    )
+
+
+@app.command()
+def serve(
+    host: str | None = typer.Option(None, "--host", help="Bind host (default from config.toml)."),
+    port: int | None = typer.Option(None, "--port", "-p", help="Bind port (default from config.toml)."),
+    no_scheduler: bool = typer.Option(False, "--no-scheduler", help="Disable background cron jobs."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Start the local FastAPI backend + bundled Web GUI server."""
+    cfg = load_config(config_path)
+    bind_host = host or cfg.server.host
+    bind_port = port or cfg.server.port
+    api_app = create_app(cfg, start_scheduler=not no_scheduler)
+
+    console.print(
+        f"[green]MyJarvis server running at[/green] [bold cyan]http://{bind_host}:{bind_port}[/bold cyan]"
+    )
+    uvicorn.run(api_app, host=bind_host, port=bind_port, log_level="info")
+
+
+@app.command()
+def gui(
+    host: str | None = typer.Option(None, "--host", help="Bind host (default from config.toml)."),
+    port: int | None = typer.Option(None, "--port", "-p", help="Bind port (default from config.toml)."),
+    no_scheduler: bool = typer.Option(False, "--no-scheduler", help="Disable background cron jobs."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Launch MyJarvis locally and open the graphical web interface in your browser."""
+    cfg = load_config(config_path)
+    bind_host = host or cfg.server.host
+    bind_port = port or cfg.server.port
+    url = f"http://{bind_host}:{bind_port}"
+
+    def _open_browser() -> None:
+        time.sleep(1.0)
+        webbrowser.open(url)
+
+    threading.Thread(target=_open_browser, daemon=True).start()
+    api_app = create_app(cfg, start_scheduler=not no_scheduler)
+    console.print(f"[green]Launching MyJarvis GUI at[/green] [bold cyan]{url}[/bold cyan]")
+    uvicorn.run(api_app, host=bind_host, port=bind_port, log_level="info")
 
 
 @app.command("show-config")

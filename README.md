@@ -1,6 +1,6 @@
 # MyJarvis
 
-A **local-first personal AI agent** built with **Python 3.12+** and **PydanticAI**—inspired by OpenJarvis.
+A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**, **FastAPI**, and **React**—inspired by OpenJarvis.
 
 ## Features
 
@@ -10,19 +10,23 @@ A **local-first personal AI agent** built with **Python 3.12+** and **PydanticAI
 - **Safe Local Tools:** Scoped filesystem tools, guarded shell execution with confirmation, keyless DuckDuckGo web search, and SSRF-guarded webpage fetching.
 
 ### Phase 2 — Persistent Memory, Local RAG & Execution Traces
-- **Single-File SQLite Storage (`~/.myjarvis/jarvis.db`):** Stores chat sessions, long-term personal memories, execution traces, and `sqlite-vec` vector embeddings in one portable database.
-- **Persistent Sessions:** `jarvis chat --session work` restores and saves full multi-turn PydanticAI history across runs.
-- **Long-Term Memory:** Save durable preferences/facts (`jarvis memory add`, `/remember`, or via the agent's `remember_fact` tool) and inject them automatically into every prompt.
-- **Local Document RAG (`sqlite-vec`):** Incrementally index local notes/code (`jarvis index ./notes`) using local Ollama embeddings (`nomic-embed-text`) and query with citations via `jarvis search` or `search_knowledge_base`.
-- **Execution Trace Logging:** Automatically records route target, model, tool calls, latency, tokens, and user ratings (`jarvis traces`, `/rate +1|-1`).
+- **Single-File SQLite Storage (`~/.myjarvis/jarvis.db`):** Stores chat sessions, long-term personal memories, execution traces, briefings, and `sqlite-vec` vector embeddings in one portable database.
+- **Persistent Sessions & Long-Term Memory:** `jarvis chat --session work`, `jarvis memory add`, and automatic memory injection into every prompt.
+- **Local Document RAG (`sqlite-vec`):** Incremental indexing (`jarvis index ./notes`) using local Ollama embeddings (`nomic-embed-text`) and citation-backed semantic search.
+- **Execution Trace Logging:** Automatically records route target, model, tool calls, latency, tokens, and ratings (`jarvis traces`, `/rate +1|-1`).
 
 ### Phase 3 — Markdown Skills Catalog & MCP Connectors
-- **Markdown Skills (`agentskills.io` style):** Discovers `<name>.md` and `<name>/SKILL.md` files across `skills/` and `~/.myjarvis/skills/`. Injects a compact index into context and loads full instructions on demand (`load_skill`)—or pin one explicitly with `--skill <name>`. Ships with `code-reviewer`, `deep-research`, and `daily-planner`.
-- **MCP Connectors (`MCPToolset`):** Plug-and-play support for external Model Context Protocol servers over `stdio`, `streamable-http`, or `sse` configured via `[[mcp.servers]]` in `config.toml`, with `jarvis mcp list` and `jarvis mcp check`.
+- **Markdown Skills (`agentskills.io` style):** Discovers `<name>.md` and `<name>/SKILL.md` across `skills/` and `~/.myjarvis/skills/`, loads them on demand (`load_skill`), or pins them via `--skill <name>`. Ships with `code-reviewer`, `deep-research`, and `daily-planner`.
+- **MCP Connectors (`MCPToolset`):** Plug-and-play `stdio`, `streamable-http`, and `sse` MCP servers via `[[mcp.servers]]` in `config.toml` (`jarvis mcp list`, `jarvis mcp check`).
+
+### Phase 4 — FastAPI Server, Web GUI & Scheduled Morning Digest
+- **FastAPI Backend (`jarvis serve`):** REST + Server-Sent Events (SSE) streaming chat, sessions, memory, RAG search/indexing, skills, traces, and briefings APIs.
+- **Bundled Vite + React + TypeScript Web UI (`jarvis gui`):** Local dark-mode dashboard served directly by FastAPI (zero Node runtime required after build).
+- **Scheduled Briefings (`APScheduler` + `jarvis digest`):** Daily `morning_digest` cron job (plus custom scheduled prompt jobs in `config.toml`) stored in SQLite and viewable in both CLI and Web GUI.
 
 ## Setup
 
-### 1. Install dependencies
+### 1. Install Python dependencies
 
 ```bash
 python3 -m venv .venv
@@ -30,7 +34,16 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-### 2. Install Ollama & pull local models
+### 2. Build the Web UI (one-time)
+
+```bash
+cd web
+npm install
+npm run build
+cd ..
+```
+
+### 3. Install Ollama & pull local models
 
 ```bash
 curl -fsSL https://ollama.com/install.sh | sh
@@ -38,7 +51,7 @@ ollama pull qwen2.5:3b
 ollama pull nomic-embed-text
 ```
 
-### 3. Check your environment
+### 4. Verify your environment
 
 ```bash
 jarvis doctor
@@ -47,24 +60,23 @@ jarvis doctor
 ## Usage
 
 ```bash
-# Single-shot question (optionally with a pinned skill or session)
-jarvis ask --skill code-reviewer "Review src/myjarvis/core/router.py"
-jarvis ask --session project "What did we just discuss?"
+# Launch the graphical Web UI + background scheduler
+jarvis gui
 
-# Interactive persistent chat
+# Or start the local server without opening a browser
+jarvis serve --port 8765
+
+# Generate or view your local Morning Briefing
+jarvis digest --fresh
+jarvis digest --list
+
+# CLI chat & single-shot ask
 jarvis chat --session default
+jarvis ask --skill code-reviewer "Review src/myjarvis/core/router.py"
 
-# Markdown skills
+# Skills, MCP, Memory, RAG, Traces
 jarvis skills list
-jarvis skills show deep-research
-jarvis skills install ./path/to/my-skill.md
-
-# MCP servers
 jarvis mcp list
-jarvis mcp check
-
-# Long-term memory & Local RAG
-jarvis memory add "I prefer concise Python code with type hints" --category coding
 jarvis index ./README.md
 jarvis search "How does local RAG work?"
 jarvis traces
@@ -75,5 +87,5 @@ jarvis traces
 - [x] **Phase 1:** Core local agent, hybrid router, safe tools, CLI (`chat`, `ask`, `doctor`)
 - [x] **Phase 2:** SQLite session persistence, long-term memory, trace logging, and `sqlite-vec` local RAG
 - [x] **Phase 3:** Markdown skills catalog (`skills/*.md`) and MCP connectors
-- [ ] **Phase 4:** FastAPI server, Vite + React web UI, and scheduled briefings (`morning_digest`)
+- [x] **Phase 4:** FastAPI server, Vite + React web UI (`jarvis gui`), and scheduled briefings (`morning_digest`)
 - [ ] **Phase 5:** Efficiency benchmarking and DSPy self-optimization from local traces
