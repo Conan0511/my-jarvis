@@ -40,11 +40,30 @@ class ToolsConfig(BaseModel):
     allow_web_fetch: bool = True
 
 
+class StorageConfig(BaseModel):
+    db_path: str = "~/.myjarvis/jarvis.db"
+
+    def resolved_db_path(self, base_dir: Path | None = None) -> Path:
+        p = Path(self.db_path).expanduser()
+        if not p.is_absolute():
+            p = (base_dir or Path.cwd()) / p
+        return p.resolve()
+
+
+class RAGConfig(BaseModel):
+    embedding_model: str = "nomic-embed-text"
+    chunk_size: int = Field(default=800, ge=100, le=8000)
+    chunk_overlap: int = Field(default=120, ge=0, le=2000)
+    top_k: int = Field(default=5, ge=1, le=50)
+
+
 class JarvisConfig(BaseModel):
     local: LocalModelConfig = Field(default_factory=LocalModelConfig)
     cloud: CloudModelConfig = Field(default_factory=CloudModelConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    rag: RAGConfig = Field(default_factory=RAGConfig)
     config_path: Path | None = Field(default=None, exclude=True)
 
     def resolved_allowed_paths(self, base_dir: Path | None = None) -> list[Path]:
@@ -103,5 +122,9 @@ def load_config(config_path: Path | None = None) -> JarvisConfig:
         cfg.cloud.model = cloud_model
     if cloud_url := os.getenv("MYJARVIS_CLOUD_BASE_URL"):
         cfg.cloud.base_url = cloud_url
+    if db_path := os.getenv("MYJARVIS_DB_PATH"):
+        cfg.storage.db_path = db_path
+    if embed_model := os.getenv("MYJARVIS_EMBEDDING_MODEL"):
+        cfg.rag.embedding_model = embed_model
 
     return cfg

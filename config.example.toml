@@ -29,3 +29,14 @@ allowed_paths = ["."]
 confirm_shell = true
 shell_timeout_seconds = 20
 allow_web_fetch = true
+
+[storage]
+# Single-file SQLite DB for sessions, long-term memory, traces, and local RAG vectors
+db_path = "~/.myjarvis/jarvis.db"
+
+[rag]
+# Local embedding model served via Ollama (`ollama pull nomic-embed-text`)
+embedding_model = "nomic-embed-text"
+chunk_size = 800
+chunk_overlap = 120
+top_k = 5
