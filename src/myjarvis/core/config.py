@@ -1,0 +1,107 @@
+"""Configuration loading for MyJarvis (TOML + environment overrides)."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+
+class LocalModelConfig(BaseModel):
+    base_url: str = "http://localhost:11434/v1"
+    model: str = "qwen2.5:3b"
+    api_key: str = "ollama"
+
+
+class CloudModelConfig(BaseModel):
+    enabled: bool = False
+    base_url: str = "https://api.openai.com/v1"
+    model: str = "gpt-4o-mini"
+    api_key_env: str = "MYJARVIS_CLOUD_API_KEY"
+
+    @property
+    def api_key(self) -> str | None:
+        value = os.getenv(self.api_key_env)
+        return value.strip() if value and value.strip() else None
+
+
+class AgentConfig(BaseModel):
+    name: str = "Jarvis"
+    max_tool_steps: int = Field(default=8, ge=1, le=50)
+    cloud_escalation_chars: int = Field(default=6000, ge=100)
+
+
+class ToolsConfig(BaseModel):
+    allowed_paths: list[str] = Field(default_factory=lambda: ["."])
+    confirm_shell: bool = True
+    shell_timeout_seconds: int = Field(default=20, ge=1, le=300)
+    allow_web_fetch: bool = True
+
+
+class JarvisConfig(BaseModel):
+    local: LocalModelConfig = Field(default_factory=LocalModelConfig)
+    cloud: CloudModelConfig = Field(default_factory=CloudModelConfig)
+    agent: AgentConfig = Field(default_factory=AgentConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    config_path: Path | None = Field(default=None, exclude=True)
+
+    def resolved_allowed_paths(self, base_dir: Path | None = None) -> list[Path]:
+        """Resolve allowed filesystem roots relative to the config file or cwd."""
+        root = base_dir or (self.config_path.parent if self.config_path else Path.cwd())
+        resolved: list[Path] = []
+        for raw in self.tools.allowed_paths:
+            p = Path(raw).expanduser()
+            if not p.is_absolute():
+                p = root / p
+            resolved.append(p.resolve())
+        return resolved
+
+
+def discover_config_path(explicit_path: Path | None = None) -> Path | None:
+    """Locate config.toml from an explicit path, cwd, or ~/.myjarvis/config.toml."""
+    if explicit_path is not None:
+        return explicit_path.expanduser().resolve()
+
+    env_path = os.getenv("MYJARVIS_CONFIG")
+    if env_path:
+        return Path(env_path).expanduser().resolve()
+
+    candidates = [
+        Path.cwd() / "config.toml",
+        Path.home() / ".myjarvis" / "config.toml",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def load_config(config_path: Path | None = None) -> JarvisConfig:
+    """Load JarvisConfig from TOML (if found) and apply environment overrides."""
+    found = discover_config_path(config_path)
+    data: dict = {}
+
+    if found is not None and found.is_file():
+        with found.open("rb") as fh:
+            data = tomllib.load(fh)
+    elif config_path is not None:
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+
+    cfg = JarvisConfig.model_validate(data)
+    cfg.config_path = found
+
+    # Environment variable overrides
+    if model := os.getenv("MYJARVIS_LOCAL_MODEL"):
+        cfg.local.model = model
+    if base_url := os.getenv("MYJARVIS_LOCAL_BASE_URL"):
+        cfg.local.base_url = base_url
+    if cloud_enabled := os.getenv("MYJARVIS_CLOUD_ENABLED"):
+        cfg.cloud.enabled = cloud_enabled.lower() in {"1", "true", "yes", "on"}
+    if cloud_model := os.getenv("MYJARVIS_CLOUD_MODEL"):
+        cfg.cloud.model = cloud_model
+    if cloud_url := os.getenv("MYJARVIS_CLOUD_BASE_URL"):
+        cfg.cloud.base_url = cloud_url
+
+    return cfg

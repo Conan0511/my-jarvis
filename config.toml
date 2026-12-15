@@ -1,0 +1,24 @@
+# MyJarvis Configuration
+# Local-first by default, with optional cloud fallback.
+
+[local]
+base_url = "http://localhost:11434/v1"
+model = "qwen2.5:3b"
+api_key = "ollama"
+
+[cloud]
+enabled = false
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "MYJARVIS_CLOUD_API_KEY"
+
+[agent]
+name = "Jarvis"
+max_tool_steps = 8
+cloud_escalation_chars = 6000
+
+[tools]
+allowed_paths = ["."]
+confirm_shell = true
+shell_timeout_seconds = 20
+allow_web_fetch = true

@@ -1,0 +1,31 @@
+# MyJarvis Configuration
+# Local-first by default, with optional cloud fallback.
+
+[local]
+# Ollama's OpenAI-compatible endpoint
+base_url = "http://localhost:11434/v1"
+# CPU-friendly tool-calling model (fits comfortably in 15GB RAM)
+model = "qwen2.5:3b"
+api_key = "ollama"
+
+[cloud]
+# Optional cloud fallback (used with `--cloud` or auto-escalation)
+enabled = false
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+# Set MYJARVIS_CLOUD_API_KEY in your environment rather than committing keys here
+api_key_env = "MYJARVIS_CLOUD_API_KEY"
+
+[agent]
+name = "Jarvis"
+max_tool_steps = 8
+# Auto-route to cloud if enabled and prompt exceeds this char length
+cloud_escalation_chars = 6000
+
+[tools]
+# Directories the filesystem tool is allowed to read/write
+allowed_paths = ["."]
+# Require interactive confirmation before executing shell commands
+confirm_shell = true
+shell_timeout_seconds = 20
+allow_web_fetch = true
