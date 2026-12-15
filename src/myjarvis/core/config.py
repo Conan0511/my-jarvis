@@ -57,6 +57,40 @@ class RAGConfig(BaseModel):
     top_k: int = Field(default=5, ge=1, le=50)
 
 
+class SkillsConfig(BaseModel):
+    directories: list[str] = Field(default_factory=lambda: ["skills", "~/.myjarvis/skills"])
+
+    def resolved_directories(self, base_dir: Path | None = None) -> list[Path]:
+        root = base_dir or Path.cwd()
+        resolved: list[Path] = []
+        for raw in self.directories:
+            p = Path(raw).expanduser()
+            if not p.is_absolute():
+                p = root / p
+            resolved.append(p.resolve())
+        return resolved
+
+
+class MCPServerConfig(BaseModel):
+    name: str
+    transport: str = "stdio"  # "stdio" | "streamable-http" | "sse"
+    enabled: bool = True
+    # stdio fields
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    cwd: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+    # http/sse fields
+    url: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    tool_prefix: str | None = None
+    timeout: float = Field(default=15.0, ge=1.0, le=300.0)
+
+
+class MCPConfig(BaseModel):
+    servers: list[MCPServerConfig] = Field(default_factory=list)
+
+
 class JarvisConfig(BaseModel):
     local: LocalModelConfig = Field(default_factory=LocalModelConfig)
     cloud: CloudModelConfig = Field(default_factory=CloudModelConfig)
@@ -64,6 +98,8 @@ class JarvisConfig(BaseModel):
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     rag: RAGConfig = Field(default_factory=RAGConfig)
+    skills: SkillsConfig = Field(default_factory=SkillsConfig)
+    mcp: MCPConfig = Field(default_factory=MCPConfig)
     config_path: Path | None = Field(default=None, exclude=True)
 
     def resolved_allowed_paths(self, base_dir: Path | None = None) -> list[Path]:

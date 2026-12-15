@@ -17,9 +17,11 @@ from rich.table import Table
 from myjarvis.agents.assistant import build_deps, build_usage_limits, create_assistant
 from myjarvis.core.config import JarvisConfig, load_config
 from myjarvis.core.router import ModelRouter
+from myjarvis.mcp.manager import MCPManager
 from myjarvis.memory.db import Database
 from myjarvis.memory.rag import LocalRAG
 from myjarvis.memory.store import MemoryStore, SessionStore
+from myjarvis.skills.catalog import SkillCatalog
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 
 app = typer.Typer(
@@ -29,14 +31,24 @@ app = typer.Typer(
 )
 memory_app = typer.Typer(help="Manage long-term personal memories.", no_args_is_help=True)
 sessions_app = typer.Typer(help="Manage persisted chat sessions.", no_args_is_help=True)
+skills_app = typer.Typer(help="Browse, inspect, and install Markdown skills.", no_args_is_help=True)
+mcp_app = typer.Typer(help="Inspect and test configured MCP servers.", no_args_is_help=True)
+
 app.add_typer(memory_app, name="memory")
 app.add_typer(sessions_app, name="sessions")
+app.add_typer(skills_app, name="skills")
+app.add_typer(mcp_app, name="mcp")
 
 console = Console()
 
 
 def _open_db(cfg: JarvisConfig) -> Database:
     return Database(cfg.storage.resolved_db_path())
+
+
+def _open_skills(cfg: JarvisConfig) -> SkillCatalog:
+    base = cfg.config_path.parent if cfg.config_path else Path.cwd()
+    return SkillCatalog(cfg.skills.resolved_directories(base_dir=base))
 
 
 def _confirm_shell_command(command: str) -> bool:
@@ -65,6 +77,7 @@ async def _run_turn(
     auto_confirm: bool,
     session_id: str | None = None,
     message_history: list | None = None,
+    pinned_skill: str | None = None,
 ) -> tuple[list, int]:
     router = ModelRouter(cfg)
     decision = router.decide(
@@ -74,12 +87,23 @@ async def _run_turn(
         model_override=model_override,
     )
 
+    skill_note = f" • skill: {pinned_skill}" if pinned_skill else ""
+    mcp_toolsets = MCPManager(cfg).build_toolsets()
+    mcp_note = f" • mcp: {len(mcp_toolsets)}" if mcp_toolsets else ""
     console.print(
-        f"[dim]route: {decision.target} • {decision.model_name} ({decision.reason})[/dim]"
+        f"[dim]route: {decision.target} • {decision.model_name} ({decision.reason})"
+        f"{skill_note}{mcp_note}[/dim]"
     )
 
     confirm_fn = (lambda _: True) if auto_confirm else _confirm_shell_command
-    deps = build_deps(cfg, confirm_fn=confirm_fn, db=db)
+    skills_catalog = _open_skills(cfg)
+    deps = build_deps(
+        cfg,
+        confirm_fn=confirm_fn,
+        db=db,
+        skills=skills_catalog,
+        pinned_skill=pinned_skill,
+    )
     agent = create_assistant(cfg, model=decision.model)
     limits = build_usage_limits(cfg)
 
@@ -90,6 +114,7 @@ async def _run_turn(
             deps=deps,
             message_history=message_history,
             usage_limits=limits,
+            toolsets=mcp_toolsets or None,
         ) as result:
             collected: list[str] = []
             async for delta in result.stream_text(delta=True):
@@ -135,6 +160,7 @@ def ask(
     cloud: bool = typer.Option(False, "--cloud", help="Force cloud fallback model."),
     local: bool = typer.Option(False, "--local", help="Force local model."),
     model: str | None = typer.Option(None, "--model", "-m", help="Override model name."),
+    skill: str | None = typer.Option(None, "--skill", help="Pin a named Markdown skill."),
     session: str | None = typer.Option(
         None, "--session", "-s", help="Optional session ID to load and save history."
     ),
@@ -143,6 +169,10 @@ def ask(
 ) -> None:
     """Run a single-shot prompt against your local-first agent."""
     cfg = load_config(config_path)
+    if skill and _open_skills(cfg).get(skill) is None:
+        console.print(f"[red]Skill '{skill}' not found.[/red] Run `jarvis skills list`.")
+        raise typer.Exit(code=1)
+
     db = _open_db(cfg)
     history = SessionStore(db).load_messages(session) if session else None
 
@@ -157,6 +187,7 @@ def ask(
             auto_confirm=yes,
             session_id=session,
             message_history=history,
+            pinned_skill=skill,
         )
     )
 
@@ -164,6 +195,7 @@ def ask(
 @app.command()
 def chat(
     session: str = typer.Option("default", "--session", "-s", help="Persistent session name."),
+    skill: str | None = typer.Option(None, "--skill", help="Pin a skill for this chat session."),
     cloud: bool = typer.Option(False, "--cloud", help="Start session routed to cloud."),
     local: bool = typer.Option(False, "--local", help="Force local-only routing."),
     model: str | None = typer.Option(None, "--model", "-m", help="Override model name."),
@@ -176,9 +208,11 @@ def chat(
     sessions = SessionStore(db)
     memories = MemoryStore(db)
     traces = TraceLogger(db)
+    catalog = _open_skills(cfg)
 
     force_cloud = cloud
     force_local = local
+    pinned_skill = skill
     history = sessions.load_messages(session)
     last_trace_id: int | None = None
 
@@ -187,8 +221,8 @@ def chat(
         Panel(
             Markdown(
                 f"**{cfg.agent.name}** is ready (`{cfg.local.model}` @ `{cfg.local.base_url}`).  \n"
-                f"Session: `{session}` • {restored_note}\n\n"
-                "Commands: `/remember <fact>` • `/rate +1|-1` • `/sessions` • `/clear` • `/local` • `/cloud` • `/exit`"
+                f"Session: `{session}` • {restored_note} • Skills loaded: **{len(catalog.list_skills())}**\n\n"
+                "Commands: `/skills` • `/skill <name|off>` • `/remember <fact>` • `/rate +1|-1` • `/sessions` • `/clear` • `/local` • `/cloud` • `/exit`"
             ),
             title="MyJarvis Chat",
             border_style="cyan",
@@ -211,6 +245,25 @@ def chat(
             history.clear()
             sessions.delete_session(session)
             console.print(f"[dim]Cleared session '{session}'.[/dim]")
+            continue
+        if user_input == "/skills":
+            found = catalog.list_skills()
+            if not found:
+                console.print("[dim]No skills found.[/dim]")
+            else:
+                for item in found:
+                    console.print(f"  • [cyan]{item.name}[/cyan]: {item.description}")
+            continue
+        if user_input.startswith("/skill "):
+            arg = user_input[len("/skill ") :].strip()
+            if arg in {"off", "none", "clear"}:
+                pinned_skill = None
+                console.print("[dim]Unpinned active skill.[/dim]")
+            elif catalog.get(arg) is not None:
+                pinned_skill = arg
+                console.print(f"[green]Pinned skill:[/green] {pinned_skill}")
+            else:
+                console.print(f"[yellow]Skill '{arg}' not found.[/yellow] Type `/skills` to list.")
             continue
         if user_input == "/sessions":
             items = sessions.list_sessions()
@@ -252,7 +305,7 @@ def chat(
             continue
         if user_input == "/help":
             console.print(
-                "[dim]/remember <fact> • /rate +1|-1 • /sessions • /clear • /local • /cloud • /exit[/dim]"
+                "[dim]/skills • /skill <name|off> • /remember <fact> • /rate +1|-1 • /sessions • /clear • /local • /cloud • /exit[/dim]"
             )
             continue
 
@@ -269,6 +322,7 @@ def chat(
                     auto_confirm=yes,
                     session_id=session,
                     message_history=history,
+                    pinned_skill=pinned_skill,
                 )
             )
         except typer.Exit:
@@ -326,6 +380,121 @@ def search(
         raise typer.Exit(code=1) from exc
 
     console.print(LocalRAG.format_hits(hits))
+
+
+@skills_app.command("list")
+def skills_list(
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """List all discovered Markdown skills."""
+    cfg = load_config(config_path)
+    skills = _open_skills(cfg).list_skills()
+    if not skills:
+        console.print("[dim]No skills found in configured skill directories.[/dim]")
+        return
+
+    table = Table(title="Markdown Skills Catalog", header_style="bold cyan")
+    table.add_column("Name", style="cyan")
+    table.add_column("Tags", style="dim")
+    table.add_column("Description")
+    table.add_column("Source", style="dim")
+    for s in skills:
+        table.add_row(s.name, ", ".join(s.tags) or "-", s.description, str(s.source_path))
+    console.print(table)
+
+
+@skills_app.command("show")
+def skills_show(
+    name: str = typer.Argument(..., help="Name of the skill to view."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Display the full instructions of a Markdown skill."""
+    cfg = load_config(config_path)
+    skill = _open_skills(cfg).get(name)
+    if skill is None:
+        console.print(f"[yellow]Skill '{name}' not found.[/yellow]")
+        raise typer.Exit(code=1)
+    console.print(Panel(Markdown(skill.body), title=f"Skill: {skill.name}", border_style="cyan"))
+
+
+@skills_app.command("install")
+def skills_install(
+    source: str = typer.Argument(..., help="Local .md file, folder, or HTTP(S) raw SKILL.md URL."),
+    name: str | None = typer.Option(None, "--name", "-n", help="Optional custom skill name."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Install a Markdown skill into your local skills directory."""
+    cfg = load_config(config_path)
+    catalog = _open_skills(cfg)
+    try:
+        installed = asyncio.run(catalog.install_from_source(source, name=name))
+    except Exception as exc:
+        console.print(f"[red]Failed to install skill:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Installed skill '{installed.name}'[/green] → {installed.source_path}"
+    )
+
+
+@mcp_app.command("list")
+def mcp_list(
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """List configured MCP servers from config.toml."""
+    cfg = load_config(config_path)
+    servers = MCPManager(cfg).all_servers()
+    if not servers:
+        console.print(
+            "[dim]No MCP servers configured. Add [[mcp.servers]] entries in config.toml.[/dim]"
+        )
+        return
+
+    table = Table(title="Configured MCP Servers", header_style="bold cyan")
+    table.add_column("Name", style="cyan")
+    table.add_column("Enabled")
+    table.add_column("Transport")
+    table.add_column("Target")
+    table.add_column("Prefix", style="dim")
+    for s in servers:
+        target = s.url if s.transport.lower() in {"sse", "http", "streamable-http"} else f"{s.command} {' '.join(s.args)}".strip()
+        table.add_row(
+            s.name,
+            "[green]yes[/green]" if s.enabled else "[dim]no[/dim]",
+            s.transport,
+            target,
+            s.tool_prefix or "-",
+        )
+    console.print(table)
+
+
+@mcp_app.command("check")
+def mcp_check(
+    name: str | None = typer.Argument(None, help="Optional single server name to probe."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Connect to enabled MCP server(s) and list their available tools."""
+    cfg = load_config(config_path)
+    manager = MCPManager(cfg)
+    targets = manager.all_servers() if name else manager.enabled_servers()
+    if name:
+        targets = [s for s in targets if s.name == name]
+
+    if not targets:
+        console.print("[dim]No matching enabled MCP servers to check.[/dim]")
+        return
+
+    for server in targets:
+        result = asyncio.run(manager.probe_server(server))
+        if result.ok:
+            tools_str = ", ".join(result.tools) or "(no tools advertised)"
+            console.print(
+                f"[green]OK[/green] [bold]{result.name}[/bold] ({result.transport}): {tools_str}"
+            )
+        else:
+            console.print(
+                f"[red]FAIL[/red] [bold]{result.name}[/bold] ({result.transport}): {result.error}"
+            )
 
 
 @memory_app.command("list")
@@ -465,13 +634,15 @@ def traces(
 def doctor(
     config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
 ) -> None:
-    """Check Python, configuration, local Ollama engine, SQLite DB, RAG, and traces."""
+    """Check Python, config, Ollama, SQLite/RAG, Skills, and MCP readiness."""
     cfg = load_config(config_path)
     router = ModelRouter(cfg)
     status = asyncio.run(router.check_local_health())
     db = _open_db(cfg)
     rag_stats = LocalRAG.from_config(cfg, db).stats()
     trace_stats = TraceLogger(db).stats()
+    skills_found = _open_skills(cfg).list_skills()
+    mcp_manager = MCPManager(cfg)
 
     embed_installed = any(
         m == cfg.rag.embedding_model or m.split(":")[0] == cfg.rag.embedding_model.split(":")[0]
@@ -498,6 +669,16 @@ def doctor(
         "[green]Ready[/green]",
         f"{db.db_path} ({trace_stats.total_runs} traces, "
         f"{rag_stats.indexed_files} files / {rag_stats.indexed_chunks} RAG chunks)",
+    )
+    table.add_row(
+        "Skills",
+        "[green]Loaded[/green]" if skills_found else "[dim]None[/dim]",
+        f"{len(skills_found)} skills (" + (", ".join(s.name for s in skills_found) or "none") + ")",
+    )
+    table.add_row(
+        "MCP Servers",
+        "[green]Enabled[/green]" if mcp_manager.enabled_servers() else "[dim]None enabled[/dim]",
+        f"{len(mcp_manager.enabled_servers())} enabled / {len(mcp_manager.all_servers())} configured",
     )
     table.add_row(
         "Local Endpoint",
@@ -528,19 +709,6 @@ def doctor(
     if status.available_models:
         console.print(
             "[dim]Installed local models:[/dim] " + ", ".join(status.available_models)
-        )
-
-    if not status.reachable:
-        console.print(
-            Panel(
-                "To run fully locally with Ollama:\n"
-                "  1. Install Ollama:  curl -fsSL https://ollama.com/install.sh | sh\n"
-                f"  2. Pull chat model:  ollama pull {cfg.local.model}\n"
-                f"  3. Pull RAG embeddings:  ollama pull {cfg.rag.embedding_model}\n"
-                "  4. Re-run:  jarvis doctor",
-                title="Next Steps",
-                border_style="yellow",
-            )
         )
 
 

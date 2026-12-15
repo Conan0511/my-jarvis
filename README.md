@@ -13,8 +13,12 @@ A **local-first personal AI agent** built with **Python 3.12+** and **PydanticAI
 - **Single-File SQLite Storage (`~/.myjarvis/jarvis.db`):** Stores chat sessions, long-term personal memories, execution traces, and `sqlite-vec` vector embeddings in one portable database.
 - **Persistent Sessions:** `jarvis chat --session work` restores and saves full multi-turn PydanticAI history across runs.
 - **Long-Term Memory:** Save durable preferences/facts (`jarvis memory add`, `/remember`, or via the agent's `remember_fact` tool) and inject them automatically into every prompt.
-- **Local Document RAG (`sqlite-vec`):** Incrementally index local notes/code (`jarvis index ./notes`) using local Ollama embeddings (`nomic-embed-text`) and query with citations via `jarvis search` or the agent's `search_knowledge_base` tool.
-- **Execution Trace Logging:** Automatically records route target, model, tool calls, latency, tokens, and user ratings (`jarvis traces`, `/rate +1|-1`) to power future benchmarking and DSPy optimization.
+- **Local Document RAG (`sqlite-vec`):** Incrementally index local notes/code (`jarvis index ./notes`) using local Ollama embeddings (`nomic-embed-text`) and query with citations via `jarvis search` or `search_knowledge_base`.
+- **Execution Trace Logging:** Automatically records route target, model, tool calls, latency, tokens, and user ratings (`jarvis traces`, `/rate +1|-1`).
+
+### Phase 3 — Markdown Skills Catalog & MCP Connectors
+- **Markdown Skills (`agentskills.io` style):** Discovers `<name>.md` and `<name>/SKILL.md` files across `skills/` and `~/.myjarvis/skills/`. Injects a compact index into context and loads full instructions on demand (`load_skill`)—or pin one explicitly with `--skill <name>`. Ships with `code-reviewer`, `deep-research`, and `daily-planner`.
+- **MCP Connectors (`MCPToolset`):** Plug-and-play support for external Model Context Protocol servers over `stdio`, `streamable-http`, or `sse` configured via `[[mcp.servers]]` in `config.toml`, with `jarvis mcp list` and `jarvis mcp check`.
 
 ## Setup
 
@@ -43,30 +47,33 @@ jarvis doctor
 ## Usage
 
 ```bash
-# Single-shot question (optionally tied to a session)
-jarvis ask "List the files in this project and summarize pyproject.toml"
+# Single-shot question (optionally with a pinned skill or session)
+jarvis ask --skill code-reviewer "Review src/myjarvis/core/router.py"
 jarvis ask --session project "What did we just discuss?"
 
 # Interactive persistent chat
 jarvis chat --session default
 
-# Long-term memory
-jarvis memory add "I prefer concise Python code with type hints" --category coding
-jarvis memory list
+# Markdown skills
+jarvis skills list
+jarvis skills show deep-research
+jarvis skills install ./path/to/my-skill.md
 
-# Local document RAG
+# MCP servers
+jarvis mcp list
+jarvis mcp check
+
+# Long-term memory & Local RAG
+jarvis memory add "I prefer concise Python code with type hints" --category coding
 jarvis index ./README.md
 jarvis search "How does local RAG work?"
-
-# Telemetry & traces
 jarvis traces
-jarvis sessions list
 ```
 
 ## Roadmap
 
 - [x] **Phase 1:** Core local agent, hybrid router, safe tools, CLI (`chat`, `ask`, `doctor`)
 - [x] **Phase 2:** SQLite session persistence, long-term memory, trace logging, and `sqlite-vec` local RAG
-- [ ] **Phase 3:** Markdown skills catalog (`skills/*.md`) and MCP connectors
+- [x] **Phase 3:** Markdown skills catalog (`skills/*.md`) and MCP connectors
 - [ ] **Phase 4:** FastAPI server, Vite + React web UI, and scheduled briefings (`morning_digest`)
 - [ ] **Phase 5:** Efficiency benchmarking and DSPy self-optimization from local traces

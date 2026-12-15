@@ -13,6 +13,7 @@ from myjarvis.core.config import JarvisConfig
 from myjarvis.memory.db import Database
 from myjarvis.memory.rag import LocalRAG
 from myjarvis.memory.store import MemoryStore
+from myjarvis.skills.catalog import SkillCatalog
 from myjarvis.tools.filesystem import PathAccessError, ScopedFilesystem
 from myjarvis.tools.shell import ConfirmFn, ShellRunner
 from myjarvis.tools.web import fetch_webpage as _fetch_webpage
@@ -26,6 +27,8 @@ class AgentDeps:
     shell: ShellRunner
     memory: MemoryStore | None = None
     rag: LocalRAG | None = None
+    skills: SkillCatalog | None = None
+    pinned_skill: str | None = None
 
 
 def build_deps(
@@ -35,6 +38,8 @@ def build_deps(
     confirm_fn: ConfirmFn | None = None,
     db: Database | None = None,
     rag: LocalRAG | None = None,
+    skills: SkillCatalog | None = None,
+    pinned_skill: str | None = None,
 ) -> AgentDeps:
     """Create runtime dependencies for the assistant agent."""
     cwd = (working_dir or Path.cwd()).resolve()
@@ -48,7 +53,16 @@ def build_deps(
     )
 
     memory_store = MemoryStore(db) if db is not None else None
-    rag_engine = rag if rag is not None else (LocalRAG.from_config(config, db) if db is not None else None)
+    rag_engine = (
+        rag
+        if rag is not None
+        else (LocalRAG.from_config(config, db) if db is not None else None)
+    )
+    skill_catalog = (
+        skills
+        if skills is not None
+        else SkillCatalog(config.skills.resolved_directories(base_dir=cwd))
+    )
 
     return AgentDeps(
         config=config,
@@ -56,6 +70,8 @@ def build_deps(
         shell=shell,
         memory=memory_store,
         rag=rag_engine,
+        skills=skill_catalog,
+        pinned_skill=pinned_skill,
     )
 
 
@@ -72,13 +88,14 @@ def create_assistant(
     *,
     model: Model | str | None = None,
 ) -> Agent[AgentDeps, str]:
-    """Build the core PydanticAI personal assistant with safe local tools, memory, and RAG."""
+    """Build the core PydanticAI personal assistant with local tools, memory, RAG, and skills."""
     base_instructions = (
         f"You are {config.agent.name}, a helpful, concise, local-first personal AI assistant "
         "running on the user's own computer.\n"
         "- Use your local tools when the user asks about files, projects, commands, personal docs, or web info.\n"
         "- Use `search_knowledge_base` to retrieve citation-backed excerpts from indexed local documents.\n"
         "- Use `remember_fact` when the user shares a durable preference or personal fact worth remembering.\n"
+        "- Use `load_skill` when a task matches a skill in the skills catalog.\n"
         "- Be transparent about actions taken and never invent file contents or command output.\n"
         "- Respect filesystem and shell safety boundaries; if an action is denied or blocked, "
         "explain why concisely."
@@ -97,6 +114,23 @@ def create_assistant(
         if ctx.deps.memory is None:
             return ""
         return ctx.deps.memory.format_for_prompt(limit=20)
+
+    @agent.instructions
+    def inject_skills_catalog(ctx: RunContext[AgentDeps]) -> str:
+        if ctx.deps.skills is None:
+            return ""
+        blocks: list[str] = []
+        catalog_text = ctx.deps.skills.format_catalog_for_prompt()
+        if catalog_text:
+            blocks.append(catalog_text)
+        if ctx.deps.pinned_skill:
+            pinned = ctx.deps.skills.get(ctx.deps.pinned_skill)
+            if pinned is not None:
+                blocks.append(
+                    "Active pinned skill (follow these instructions closely):\n\n"
+                    + pinned.render_for_agent()
+                )
+        return "\n\n".join(blocks)
 
     @agent.tool
     def list_directory(ctx: RunContext[AgentDeps], path: str = ".") -> str:
@@ -135,7 +169,7 @@ def create_assistant(
         if ctx.deps.memory is None:
             return "Memory storage is not configured."
         record = ctx.deps.memory.add(fact, category=category)
-        return f"Saved memory #{record.id} [{record.category}]: {record.content}"
+        return f"Saved memory #{record.id} ({record.category}): {record.content}"
 
     @agent.tool
     def recall_memories(ctx: RunContext[AgentDeps], query: str = "") -> str:
@@ -145,7 +179,7 @@ def create_assistant(
         records = ctx.deps.memory.search(query, limit=10)
         if not records:
             return "No matching memories found."
-        return "\n".join(f"- #{r.id} [{r.category}] {r.content}" for r in records)
+        return "\n".join(f"- #{r.id} ({r.category}) {r.content}" for r in records)
 
     @agent.tool
     async def search_knowledge_base(
@@ -159,6 +193,27 @@ def create_assistant(
             return LocalRAG.format_hits(hits)
         except Exception as exc:
             return f"Knowledge base search failed: {exc}"
+
+    @agent.tool
+    def list_skills(ctx: RunContext[AgentDeps], query: str = "") -> str:
+        """List available on-demand Markdown skills (optionally filtered by keyword)."""
+        if ctx.deps.skills is None:
+            return "Skills catalog is not configured."
+        found = ctx.deps.skills.search(query) if query.strip() else ctx.deps.skills.list_skills()
+        if not found:
+            return "No matching skills found."
+        return "\n".join(f"- {s.name}: {s.description}" for s in found)
+
+    @agent.tool
+    def load_skill(ctx: RunContext[AgentDeps], name: str) -> str:
+        """Load the full instructions for a named skill from the skills catalog."""
+        if ctx.deps.skills is None:
+            return "Skills catalog is not configured."
+        skill = ctx.deps.skills.get(name)
+        if skill is None:
+            available = ", ".join(s.name for s in ctx.deps.skills.list_skills()) or "(none)"
+            return f"Skill '{name}' not found. Available skills: {available}"
+        return skill.render_for_agent()
 
     if config.tools.allow_web_fetch:
 

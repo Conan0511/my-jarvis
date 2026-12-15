@@ -31,3 +31,9 @@ embedding_model = "nomic-embed-text"
 chunk_size = 800
 chunk_overlap = 120
 top_k = 5
+
+[skills]
+directories = ["skills", "~/.myjarvis/skills"]
+
+[mcp]
+servers = []

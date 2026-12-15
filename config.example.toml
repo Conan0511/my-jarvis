@@ -40,3 +40,18 @@ embedding_model = "nomic-embed-text"
 chunk_size = 800
 chunk_overlap = 120
 top_k = 5
+
+[skills]
+# Directories scanned for Markdown skills (`<name>.md` or `<name>/SKILL.md`)
+directories = ["skills", "~/.myjarvis/skills"]
+
+[mcp]
+# Configure external MCP servers (stdio, streamable-http, or sse).
+# Example (disabled by default):
+# [[mcp.servers]]
+# name = "filesystem"
+# transport = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# enabled = false
+servers = []
