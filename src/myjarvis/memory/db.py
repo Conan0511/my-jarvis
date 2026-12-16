@@ -69,6 +69,41 @@ CREATE TABLE IF NOT EXISTS briefings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_briefings_created_at ON briefings(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS bench_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    suite_name TEXT NOT NULL,
+    route_target TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    skill_name TEXT,
+    samples INTEGER NOT NULL,
+    passed INTEGER NOT NULL,
+    accuracy REAL NOT NULL,
+    avg_latency_ms REAL NOT NULL,
+    tokens_per_sec REAL NOT NULL,
+    energy_joules REAL NOT NULL,
+    energy_source TEXT NOT NULL,
+    estimated_cost_usd REAL NOT NULL,
+    score_per_joule REAL NOT NULL,
+    details_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bench_runs_created_at ON bench_runs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS optimization_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    policy TEXT NOT NULL,
+    target TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    traces_used INTEGER NOT NULL,
+    applied INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL,
+    diff_text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_optimization_runs_created_at ON optimization_runs(created_at DESC);
 """
 
 

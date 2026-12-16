@@ -110,6 +110,16 @@ def create_assistant(
     )
 
     @agent.instructions
+    def inject_learned_instructions(ctx: RunContext[AgentDeps]) -> str:
+        path = ctx.deps.config.evals.resolved_learned_instructions_path()
+        if not path.is_file():
+            return ""
+        content = path.read_text(encoding="utf-8", errors="replace").strip()
+        if not content:
+            return ""
+        return "Learned guidelines from previous local optimization:\n\n" + content
+
+    @agent.instructions
     def inject_long_term_memories(ctx: RunContext[AgentDeps]) -> str:
         if ctx.deps.memory is None:
             return ""

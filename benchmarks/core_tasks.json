@@ -1,0 +1,71 @@
+{
+  "name": "core-local-v1",
+  "description": "Core local-first personal AI benchmark covering reasoning, coding, formatting, and tool use.",
+  "tasks": [
+    {
+      "id": "math-word-problem",
+      "category": "reasoning",
+      "prompt": "A local model processes 24 tokens per second. How many seconds does it take to generate 360 tokens? Reply with the exact number.",
+      "checks": {
+        "contains_any": ["15"]
+      }
+    },
+    {
+      "id": "python-bug-fix",
+      "category": "coding",
+      "prompt": "Fix the bug in this Python function so it returns the average safely for an empty list: `def avg(nums): return sum(nums) / len(nums)`. Include `if not nums` or `len(nums) == 0` and return `0`.",
+      "checks": {
+        "contains_all": ["def avg", "return"],
+        "contains_any": ["if not nums", "len(nums) == 0"]
+      }
+    },
+    {
+      "id": "json-extraction",
+      "category": "structured",
+      "prompt": "Extract name and port from 'Service myjarvis runs on port 8765' as valid JSON containing keys \"service\" and \"port\".",
+      "checks": {
+        "contains_all": ["myjarvis", "8765", "service", "port"]
+      }
+    },
+    {
+      "id": "sqlite-sql-query",
+      "category": "coding",
+      "prompt": "Write a single SQLite SELECT query to count rows in table `traces` grouped by `route_target`.",
+      "checks": {
+        "contains_all": ["SELECT", "COUNT", "FROM traces", "GROUP BY", "route_target"]
+      }
+    },
+    {
+      "id": "logic-deduction",
+      "category": "reasoning",
+      "prompt": "Alice is taller than Bob. Charlie is shorter than Bob. Who is the tallest? Answer in one short sentence.",
+      "checks": {
+        "contains_all": ["Alice"]
+      }
+    },
+    {
+      "id": "tool-list-dir",
+      "category": "tools",
+      "prompt": "Use your `list_directory` tool to inspect the current workspace directory and tell me one file or folder you see.",
+      "checks": {
+        "tool_used": "list_directory"
+      }
+    },
+    {
+      "id": "tool-memory-save",
+      "category": "tools",
+      "prompt": "Use your `remember_fact` tool to save this preference: 'Prefers local-first privacy tools'. Confirm once saved.",
+      "checks": {
+        "tool_used": "remember_fact"
+      }
+    },
+    {
+      "id": "concise-summary",
+      "category": "writing",
+      "prompt": "In exactly 3 bullet points, explain why running an AI assistant locally is useful. Mention privacy and offline access.",
+      "checks": {
+        "contains_all": ["privacy", "offline"]
+      }
+    }
+  ]
+}

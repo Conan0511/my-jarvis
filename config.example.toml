@@ -68,3 +68,12 @@ morning_digest_cron = "0 8 * * *"
 # Topics to pull from your local RAG & memories in the morning briefing
 digest_topics = ["priorities", "todo", "goals"]
 jobs = []
+
+[evals]
+# Fallback average CPU/GPU power draw (Watts) when hardware energy sensors aren't readable
+estimated_watts = 15.0
+# Cloud cost estimation (USD per 1M tokens) when benchmarking --cloud
+cloud_input_cost_per_1m = 0.15
+cloud_output_cost_per_1m = 0.60
+# File where `jarvis optimize --target system --apply` stores learned system instructions
+learned_instructions_path = "~/.myjarvis/learned_instructions.md"

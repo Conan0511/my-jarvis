@@ -20,6 +20,8 @@ from rich.table import Table
 from myjarvis.agents.assistant import build_deps, build_usage_limits, create_assistant
 from myjarvis.core.config import JarvisConfig, load_config
 from myjarvis.core.router import ModelRouter
+from myjarvis.evals.bench import BenchStore, run_benchmark
+from myjarvis.evals.optimizer import OptimizationStore, OptimizerPolicy, run_optimization
 from myjarvis.mcp.manager import MCPManager
 from myjarvis.memory.db import Database
 from myjarvis.memory.rag import LocalRAG
@@ -803,6 +805,183 @@ def gui(
     api_app = create_app(cfg, start_scheduler=not no_scheduler)
     console.print(f"[green]Launching MyJarvis GUI at[/green] [bold cyan]{url}[/bold cyan]")
     uvicorn.run(api_app, host=bind_host, port=bind_port, log_level="info")
+
+
+@app.command()
+def bench(
+    suite: Path | None = typer.Option(None, "--suite", help="Path to custom benchmark JSON suite."),
+    max_samples: int | None = typer.Option(None, "--max-samples", "-n", help="Limit tasks run."),
+    skill: str | None = typer.Option(None, "--skill", help="Benchmark with a pinned skill."),
+    model: str | None = typer.Option(None, "--model", "-m", help="Override model name."),
+    cloud: bool = typer.Option(False, "--cloud", help="Run benchmark against cloud model."),
+    history: bool = typer.Option(False, "--history", help="Show previous benchmark runs."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Benchmark accuracy, latency, tok/s, energy (J), cost, and Intelligence-Per-Watt."""
+    cfg = load_config(config_path)
+    db = _open_db(cfg)
+
+    if history:
+        runs = BenchStore(db).list_recent(limit=20)
+        if not runs:
+            console.print("[dim]No benchmark runs recorded yet. Run `jarvis bench`.[/dim]")
+            return
+        table = Table(title="Benchmark History", header_style="bold cyan")
+        table.add_column("ID", style="dim")
+        table.add_column("Model")
+        table.add_column("Route")
+        table.add_column("Skill", style="dim")
+        table.add_column("Accuracy")
+        table.add_column("Latency")
+        table.add_column("Tok/s")
+        table.add_column("Energy")
+        table.add_column("Score/J")
+        table.add_column("Cost")
+        for r in runs:
+            table.add_row(
+                str(r.id),
+                r.model_name,
+                r.route_target,
+                r.skill_name or "-",
+                f"{r.accuracy:.0%} ({r.passed}/{r.samples})",
+                f"{r.avg_latency_ms:.0f}ms",
+                f"{r.tokens_per_sec:.1f}",
+                f"{r.energy_joules:.1f}J ({r.energy_source})",
+                f"{r.score_per_joule:.2f}",
+                f"${r.estimated_cost_usd:.4f}",
+            )
+        console.print(table)
+        return
+
+    console.print("[dim]Running local-first efficiency benchmark...[/dim]")
+    try:
+        record = asyncio.run(
+            run_benchmark(
+                cfg,
+                db,
+                suite_path=suite,
+                max_samples=max_samples,
+                force_cloud=cloud,
+                model_override=model,
+                skill_name=skill,
+            )
+        )
+    except Exception as exc:
+        console.print(f"[red]Benchmark failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Benchmark #{record.id}: {record.suite_name}", header_style="bold cyan")
+    table.add_column("Task")
+    table.add_column("Category", style="dim")
+    table.add_column("Result")
+    table.add_column("Latency")
+    table.add_column("Energy")
+    table.add_column("Notes")
+    for item in record.details:
+        status_str = "[green]PASS[/green]" if item["passed"] else "[red]FAIL[/red]"
+        table.add_row(
+            item["task_id"],
+            item["category"],
+            status_str,
+            f"{item['latency_ms']}ms",
+            f"{item['energy_joules']:.2f}J",
+            item["reason"],
+        )
+    console.print(table)
+
+    console.print(
+        Panel(
+            f"Model: [bold]{record.model_name}[/bold] ({record.route_target}) • "
+            f"Accuracy: [bold green]{record.accuracy:.0%}[/bold green] ({record.passed}/{record.samples})\n"
+            f"Avg Latency: [bold]{record.avg_latency_ms:.0f}ms[/bold] • "
+            f"Throughput: [bold]{record.tokens_per_sec:.1f} tok/s[/bold]\n"
+            f"Energy: [bold]{record.energy_joules:.2f} J[/bold] ({record.energy_source}) • "
+            f"Score/Joule: [bold cyan]{record.score_per_joule:.3f}[/bold cyan] • "
+            f"Est. Cost: [bold]${record.estimated_cost_usd:.4f}[/bold]",
+            title="Intelligence-Per-Watt Summary",
+            border_style="green",
+        )
+    )
+
+
+@app.command()
+def optimize(
+    target: str = typer.Option("system", "--target", "-t", help="'system' or 'skill:<name>'."),
+    skill: str | None = typer.Option(None, "--skill", help="Shortcut for --target skill:<name>."),
+    policy: str = typer.Option("builtin", "--policy", "-p", help="'builtin' or 'dspy'."),
+    apply: bool = typer.Option(False, "--apply", help="Write optimized instructions (with .bak backup)."),
+    max_traces: int = typer.Option(20, "--max-traces", help="Max local traces to analyze."),
+    cloud: bool = typer.Option(False, "--cloud", help="Use cloud model for optimization."),
+    model: str | None = typer.Option(None, "--model", "-m", help="Override optimizer model."),
+    history: bool = typer.Option(False, "--history", help="Show past optimization runs."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Optimize system guidelines or a Markdown skill from your local trace history."""
+    cfg = load_config(config_path)
+    db = _open_db(cfg)
+
+    if history:
+        runs = OptimizationStore(db).list_recent(limit=20)
+        if not runs:
+            console.print("[dim]No optimization runs recorded yet.[/dim]")
+            return
+        table = Table(title="Optimization History", header_style="bold cyan")
+        table.add_column("ID", style="dim")
+        table.add_column("Policy")
+        table.add_column("Target")
+        table.add_column("Applied")
+        table.add_column("Traces")
+        table.add_column("Summary")
+        for r in runs:
+            table.add_row(
+                str(r.id),
+                r.policy,
+                r.target,
+                "[green]yes[/green]" if r.applied else "[dim]dry-run[/dim]",
+                str(r.traces_used),
+                r.summary,
+            )
+        console.print(table)
+        return
+
+    resolved_target = f"skill:{skill}" if skill else target
+    if policy not in {"builtin", "dspy"}:
+        console.print("[red]Invalid --policy.[/red] Choose 'builtin' or 'dspy'.")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[dim]Optimizing {resolved_target} using policy='{policy}' (apply={apply})...[/dim]"
+    )
+    try:
+        res = asyncio.run(
+            run_optimization(
+                cfg,
+                db,
+                target=resolved_target,
+                policy=policy,  # type: ignore[arg-type]
+                apply=apply,
+                max_traces=max_traces,
+                force_cloud=cloud,
+                model_override=model,
+            )
+        )
+    except Exception as exc:
+        console.print(f"[red]Optimization failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    status_line = (
+        f"[green]Applied to[/green] {res.target_path}"
+        + (f" (backup: {res.backup_path})" if res.backup_path else "")
+        if res.record.applied
+        else f"[yellow]Dry-run preview[/yellow] — pass [bold]--apply[/bold] to write {res.target_path}"
+    )
+    console.print(
+        Panel(
+            f"{res.record.summary}\n\n{status_line}\n\n{res.record.diff_text}",
+            title=f"Optimization #{res.record.id} ({res.record.policy} • {res.record.target})",
+            border_style="cyan",
+        )
+    )
 
 
 @app.command("show-config")

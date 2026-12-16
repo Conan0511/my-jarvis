@@ -1,6 +1,6 @@
 # MyJarvis
 
-A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**, **FastAPI**, and **React**—inspired by OpenJarvis.
+A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**, **FastAPI**, **React**, and **DSPy**—inspired by OpenJarvis.
 
 ## Features
 
@@ -10,7 +10,7 @@ A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**,
 - **Safe Local Tools:** Scoped filesystem tools, guarded shell execution with confirmation, keyless DuckDuckGo web search, and SSRF-guarded webpage fetching.
 
 ### Phase 2 — Persistent Memory, Local RAG & Execution Traces
-- **Single-File SQLite Storage (`~/.myjarvis/jarvis.db`):** Stores chat sessions, long-term personal memories, execution traces, briefings, and `sqlite-vec` vector embeddings in one portable database.
+- **Single-File SQLite Storage (`~/.myjarvis/jarvis.db`):** Stores chat sessions, long-term personal memories, execution traces, briefings, benchmarks, optimizations, and `sqlite-vec` vector embeddings.
 - **Persistent Sessions & Long-Term Memory:** `jarvis chat --session work`, `jarvis memory add`, and automatic memory injection into every prompt.
 - **Local Document RAG (`sqlite-vec`):** Incremental indexing (`jarvis index ./notes`) using local Ollama embeddings (`nomic-embed-text`) and citation-backed semantic search.
 - **Execution Trace Logging:** Automatically records route target, model, tool calls, latency, tokens, and ratings (`jarvis traces`, `/rate +1|-1`).
@@ -20,9 +20,13 @@ A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**,
 - **MCP Connectors (`MCPToolset`):** Plug-and-play `stdio`, `streamable-http`, and `sse` MCP servers via `[[mcp.servers]]` in `config.toml` (`jarvis mcp list`, `jarvis mcp check`).
 
 ### Phase 4 — FastAPI Server, Web GUI & Scheduled Morning Digest
-- **FastAPI Backend (`jarvis serve`):** REST + Server-Sent Events (SSE) streaming chat, sessions, memory, RAG search/indexing, skills, traces, and briefings APIs.
+- **FastAPI Backend (`jarvis serve`):** REST + Server-Sent Events (SSE) streaming chat, sessions, memory, RAG search/indexing, skills, traces, briefings, and evals APIs.
 - **Bundled Vite + React + TypeScript Web UI (`jarvis gui`):** Local dark-mode dashboard served directly by FastAPI (zero Node runtime required after build).
-- **Scheduled Briefings (`APScheduler` + `jarvis digest`):** Daily `morning_digest` cron job (plus custom scheduled prompt jobs in `config.toml`) stored in SQLite and viewable in both CLI and Web GUI.
+- **Scheduled Briefings (`APScheduler` + `jarvis digest`):** Daily `morning_digest` cron job plus custom scheduled prompt jobs stored in SQLite.
+
+### Phase 5 — Efficiency Benchmarking & Trace Self-Optimization
+- **Intelligence-Per-Watt Benchmarking (`jarvis bench`):** Evaluates accuracy, latency, throughput (`tok/s`), energy in Joules (Intel RAPL → battery power → configurable TDP estimate), dollar cost, and **Score/Joule** against `benchmarks/core_tasks.json` (or any custom suite).
+- **Local Self-Optimization (`jarvis optimize`):** Improves your learned system guidelines (`~/.myjarvis/learned_instructions.md`) or any Markdown skill (`--skill <name>`) from your rated local SQLite traces—supporting both the lightweight `builtin` trace-reflection policy and `dspy` (`BootstrapFewShot`), with unified diffs and automatic `.bak` backups.
 
 ## Setup
 
@@ -31,7 +35,7 @@ A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**,
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,optimize]"
 ```
 
 ### 2. Build the Web UI (one-time)
@@ -63,22 +67,20 @@ jarvis doctor
 # Launch the graphical Web UI + background scheduler
 jarvis gui
 
-# Or start the local server without opening a browser
-jarvis serve --port 8765
+# Run efficiency benchmarks & view history
+jarvis bench --max-samples 4
+jarvis bench --history
 
-# Generate or view your local Morning Briefing
+# Optimize system guidelines or a Markdown skill from local traces
+jarvis optimize --target system --policy builtin        # dry-run diff preview
+jarvis optimize --target system --policy builtin --apply
+jarvis optimize --skill code-reviewer --policy dspy --apply
+
+# Morning briefing, CLI chat, skills, RAG & traces
 jarvis digest --fresh
-jarvis digest --list
-
-# CLI chat & single-shot ask
 jarvis chat --session default
 jarvis ask --skill code-reviewer "Review src/myjarvis/core/router.py"
-
-# Skills, MCP, Memory, RAG, Traces
-jarvis skills list
-jarvis mcp list
 jarvis index ./README.md
-jarvis search "How does local RAG work?"
 jarvis traces
 ```
 
@@ -88,4 +90,4 @@ jarvis traces
 - [x] **Phase 2:** SQLite session persistence, long-term memory, trace logging, and `sqlite-vec` local RAG
 - [x] **Phase 3:** Markdown skills catalog (`skills/*.md`) and MCP connectors
 - [x] **Phase 4:** FastAPI server, Vite + React web UI (`jarvis gui`), and scheduled briefings (`morning_digest`)
-- [ ] **Phase 5:** Efficiency benchmarking and DSPy self-optimization from local traces
+- [x] **Phase 5:** Efficiency benchmarking (`jarvis bench`) and local trace / DSPy self-optimization (`jarvis optimize`)

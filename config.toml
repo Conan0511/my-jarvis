@@ -47,3 +47,9 @@ enabled = true
 morning_digest_cron = "0 8 * * *"
 digest_topics = ["priorities", "todo", "goals"]
 jobs = []
+
+[evals]
+estimated_watts = 15.0
+cloud_input_cost_per_1m = 0.15
+cloud_output_cost_per_1m = 0.60
+learned_instructions_path = "~/.myjarvis/learned_instructions.md"

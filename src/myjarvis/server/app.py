@@ -27,6 +27,8 @@ from pydantic_ai.models import Model
 from myjarvis.agents.assistant import build_deps, build_usage_limits, create_assistant
 from myjarvis.core.config import JarvisConfig
 from myjarvis.core.router import ModelRouter
+from myjarvis.evals.bench import BenchStore, run_benchmark
+from myjarvis.evals.optimizer import OptimizationStore
 from myjarvis.mcp.manager import MCPManager
 from myjarvis.memory.db import Database
 from myjarvis.memory.rag import LocalRAG
@@ -65,6 +67,12 @@ class RAGIndexRequest(BaseModel):
 
 class GenerateBriefingRequest(BaseModel):
     focus: str | None = None
+
+
+class RunBenchmarkRequest(BaseModel):
+    max_samples: int | None = Field(default=3, ge=1, le=50)
+    skill: str | None = None
+    route: Literal["local", "cloud"] = "local"
 
 
 def _sse_event(event: str, data: dict) -> str:
@@ -409,6 +417,30 @@ def create_app(
     @app.get("/api/scheduler/jobs")
     def api_scheduler_jobs() -> list[dict]:
         return [asdict(j) for j in scheduler.list_jobs()]
+
+    @app.get("/api/evals/benchmarks")
+    def api_list_benchmarks(limit: int = 20) -> list[dict]:
+        return [asdict(r) for r in BenchStore(database).list_recent(limit=limit)]
+
+    @app.post("/api/evals/benchmarks/run")
+    async def api_run_benchmark(req: RunBenchmarkRequest) -> dict:
+        try:
+            rec = await run_benchmark(
+                config,
+                database,
+                max_samples=req.max_samples,
+                force_cloud=(req.route == "cloud"),
+                injected_model=model_override,
+                skill_name=req.skill,
+                working_dir=base_dir,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return asdict(rec)
+
+    @app.get("/api/evals/optimizations")
+    def api_list_optimizations(limit: int = 20) -> list[dict]:
+        return [asdict(r) for r in OptimizationStore(database).list_recent(limit=limit)]
 
     # Serve compiled Vite + React SPA if present
     assets_dir = dist_dir / "assets"

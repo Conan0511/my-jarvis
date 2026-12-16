@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
   api,
+  BenchmarkRunItem,
   BriefingItem,
   ChatTurn,
   HealthData,
   MemoryItem,
+  OptimizationRunItem,
   RAGHit,
   ScheduledJobItem,
   SessionSummary,
@@ -13,7 +15,7 @@ import {
   TraceItem,
 } from "./api";
 
-type Tab = "chat" | "digest" | "memory" | "skills";
+type Tab = "chat" | "digest" | "memory" | "skills" | "evals";
 
 export function App() {
   const [tab, setTab] = useState<Tab>("chat");
@@ -49,6 +51,12 @@ export function App() {
   const [jobs, setJobs] = useState<ScheduledJobItem[]>([]);
   const [digestFocus, setDigestFocus] = useState("");
   const [generatingDigest, setGeneratingDigest] = useState(false);
+
+  // Benchmarks & Optimizations
+  const [benchmarks, setBenchmarks] = useState<BenchmarkRunItem[]>([]);
+  const [optimizations, setOptimizations] = useState<OptimizationRunItem[]>([]);
+  const [benchSamples, setBenchSamples] = useState(3);
+  const [runningBench, setRunningBench] = useState(false);
 
   async function refreshOverview() {
     try {
@@ -95,6 +103,9 @@ export function App() {
     } else if (tab === "digest") {
       api.briefings().then(setBriefings).catch(() => {});
       api.schedulerJobs().then(setJobs).catch(() => {});
+    } else if (tab === "evals") {
+      api.benchmarks().then(setBenchmarks).catch(() => {});
+      api.optimizations().then(setOptimizations).catch(() => {});
     }
   }, [tab]);
 
@@ -217,6 +228,16 @@ export function App() {
     }
   }
 
+  async function handleRunBenchmark() {
+    setRunningBench(true);
+    try {
+      await api.runBenchmark(benchSamples, pinnedSkill || null);
+      setBenchmarks(await api.benchmarks());
+    } finally {
+      setRunningBench(false);
+    }
+  }
+
   return (
     <div className="layout">
       <aside className="sidebar">
@@ -239,6 +260,9 @@ export function App() {
           </button>
           <button className={tab === "skills" ? "active" : ""} onClick={() => setTab("skills")}>
             Skills &amp; Traces
+          </button>
+          <button className={tab === "evals" ? "active" : ""} onClick={() => setTab("evals")}>
+            Evals &amp; Bench
           </button>
         </nav>
 
@@ -576,6 +600,82 @@ export function App() {
                         {t.latency_ms}ms
                       </div>
                       <div className="muted">{t.prompt}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "evals" && (
+          <div className="panel-scroll">
+            <div className="card">
+              <h2>Efficiency Benchmark (Intelligence-Per-Watt)</h2>
+              <div className="controls">
+                <label className="muted">Samples:</label>
+                <select
+                  value={benchSamples}
+                  onChange={(e) => setBenchSamples(Number(e.target.value))}
+                >
+                  <option value={2}>2 tasks (quick)</option>
+                  <option value={4}>4 tasks</option>
+                  <option value={8}>8 tasks (full suite)</option>
+                </select>
+                <button
+                  className="primary"
+                  disabled={runningBench}
+                  onClick={handleRunBenchmark}
+                >
+                  {runningBench ? "Running Benchmark..." : "Run Local Benchmark"}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="card">
+                <h2>Benchmark Runs ({benchmarks.length})</h2>
+                <div className="list">
+                  {benchmarks.length === 0 && (
+                    <div className="muted">
+                      No benchmarks yet. Click &ldquo;Run Local Benchmark&rdquo; or run{" "}
+                      <code>jarvis bench</code>.
+                    </div>
+                  )}
+                  {benchmarks.map((b) => (
+                    <div key={b.id} className="list-item" style={{ flexDirection: "column" }}>
+                      <div>
+                        <strong>#{b.id}</strong> • {b.model_name} ({b.route_target}) —{" "}
+                        <strong>{Math.round(b.accuracy * 100)}%</strong> ({b.passed}/{b.samples})
+                      </div>
+                      <div className="muted">
+                        {Math.round(b.avg_latency_ms)}ms avg • {b.tokens_per_sec.toFixed(1)} tok/s •{" "}
+                        {b.energy_joules.toFixed(1)}J ({b.energy_source}) • Score/J:{" "}
+                        {b.score_per_joule.toFixed(2)} • ${b.estimated_cost_usd.toFixed(4)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="card">
+                <h2>Optimization History ({optimizations.length})</h2>
+                <div className="list">
+                  {optimizations.length === 0 && (
+                    <div className="muted">
+                      No optimization runs yet. Rate traces and run{" "}
+                      <code>jarvis optimize --apply</code>.
+                    </div>
+                  )}
+                  {optimizations.map((o) => (
+                    <div key={o.id} className="list-item" style={{ flexDirection: "column" }}>
+                      <div>
+                        <strong>#{o.id}</strong> • {o.policy} → <code>{o.target}</code>{" "}
+                        <span className={`badge ${o.applied ? "ok" : "err"}`}>
+                          {o.applied ? "applied" : "dry-run"}
+                        </span>
+                      </div>
+                      <div className="muted">{o.summary}</div>
                     </div>
                   ))}
                 </div>

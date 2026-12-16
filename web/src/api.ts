@@ -94,6 +94,35 @@ export interface RAGHit {
   score: number;
 }
 
+export interface BenchmarkRunItem {
+  id: number;
+  suite_name: string;
+  route_target: string;
+  model_name: string;
+  skill_name: string | null;
+  samples: number;
+  passed: number;
+  accuracy: number;
+  avg_latency_ms: number;
+  tokens_per_sec: number;
+  energy_joules: number;
+  energy_source: string;
+  estimated_cost_usd: number;
+  score_per_joule: number;
+  created_at: string;
+}
+
+export interface OptimizationRunItem {
+  id: number;
+  policy: string;
+  target: string;
+  model_name: string;
+  traces_used: number;
+  applied: boolean;
+  summary: string;
+  created_at: string;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     headers: { "Content-Type": "application/json" },
@@ -145,6 +174,13 @@ export const api = {
       body: JSON.stringify({ focus: focus || null }),
     }),
   schedulerJobs: () => jsonFetch<ScheduledJobItem[]>("/api/scheduler/jobs"),
+  benchmarks: () => jsonFetch<BenchmarkRunItem[]>("/api/evals/benchmarks"),
+  runBenchmark: (max_samples = 3, skill?: string | null) =>
+    jsonFetch<BenchmarkRunItem>("/api/evals/benchmarks/run", {
+      method: "POST",
+      body: JSON.stringify({ max_samples, skill: skill || null, route: "local" }),
+    }),
+  optimizations: () => jsonFetch<OptimizationRunItem[]>("/api/evals/optimizations"),
 };
 
 export interface StreamCallbacks {

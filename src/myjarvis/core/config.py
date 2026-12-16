@@ -111,6 +111,19 @@ class SchedulerConfig(BaseModel):
     jobs: list[ScheduledJobConfig] = Field(default_factory=list)
 
 
+class EvalsConfig(BaseModel):
+    estimated_watts: float = Field(default=15.0, gt=0.0, le=1000.0)
+    cloud_input_cost_per_1m: float = Field(default=0.15, ge=0.0)
+    cloud_output_cost_per_1m: float = Field(default=0.60, ge=0.0)
+    learned_instructions_path: str = "~/.myjarvis/learned_instructions.md"
+
+    def resolved_learned_instructions_path(self, base_dir: Path | None = None) -> Path:
+        p = Path(self.learned_instructions_path).expanduser()
+        if not p.is_absolute():
+            p = (base_dir or Path.cwd()) / p
+        return p.resolve()
+
+
 class JarvisConfig(BaseModel):
     local: LocalModelConfig = Field(default_factory=LocalModelConfig)
     cloud: CloudModelConfig = Field(default_factory=CloudModelConfig)
@@ -122,6 +135,7 @@ class JarvisConfig(BaseModel):
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
+    evals: EvalsConfig = Field(default_factory=EvalsConfig)
     config_path: Path | None = Field(default=None, exclude=True)
 
     def resolved_allowed_paths(self, base_dir: Path | None = None) -> list[Path]:
