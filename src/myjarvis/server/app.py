@@ -24,7 +24,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 
-from myjarvis.agents.assistant import build_deps, build_usage_limits, create_assistant
+from myjarvis.agents.assistant import (
+    build_deps,
+    build_usage_limits,
+    create_assistant,
+    select_tool_groups,
+    trim_message_history,
+)
 from myjarvis.core.config import JarvisConfig
 from myjarvis.core.router import ModelRouter
 from myjarvis.evals.bench import BenchStore, run_benchmark
@@ -214,9 +220,18 @@ def create_app(
             skills=skills_catalog,
             pinned_skill=req.skill,
         )
-        agent = create_assistant(config, model=chosen_model)
+        tool_groups = select_tool_groups(
+            req.prompt,
+            tool_mode=config.agent.tool_mode,
+            pinned_skill=req.skill,
+        )
+        agent = create_assistant(config, model=chosen_model, tool_groups=tool_groups)
         limits = build_usage_limits(config)
-        mcp_toolsets = MCPManager(config).build_toolsets()
+        mcp_toolsets = MCPManager(config).build_toolsets() if tool_groups else []
+        prompt_history = trim_message_history(
+            history,
+            max_messages=config.agent.max_history_messages,
+        )
 
         async def event_generator() -> AsyncIterator[str]:
             yield _sse_event(
@@ -234,7 +249,7 @@ def create_app(
                 async with agent.run_stream(
                     req.prompt,
                     deps=deps,
-                    message_history=history,
+                    message_history=prompt_history,
                     usage_limits=limits,
                     toolsets=mcp_toolsets or None,
                 ) as result:
@@ -244,8 +259,8 @@ def create_app(
                         yield _sse_event("delta", {"text": delta})
 
                     response_text = "".join(chunks)
-                    all_messages = list(result.all_messages())
                     new_messages = list(result.new_messages())
+                    all_messages = [*history, *new_messages]
                     usage = result.usage
 
                 latency_ms = int((time.perf_counter() - started) * 1000)

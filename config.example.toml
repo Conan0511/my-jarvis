@@ -4,9 +4,13 @@
 [local]
 # Ollama's OpenAI-compatible endpoint
 base_url = "http://localhost:11434/v1"
-# CPU-friendly tool-calling model (fits comfortably in 15GB RAM)
+# CPU-friendly tool-calling model (fits comfortably in 15GB RAM; use qwen2.5:1.5b for even faster CPU replies)
 model = "qwen2.5:3b"
 api_key = "ollama"
+# Keep model pinned in RAM so Ollama avoids ~30s cold reloads between turns
+keep_alive = "30m"
+# Cap reply tokens for snappy local CPU responses
+max_tokens = 384
 
 [cloud]
 # Optional cloud fallback (used with `--cloud` or auto-escalation)
@@ -21,6 +25,10 @@ name = "Jarvis"
 max_tool_steps = 8
 # Auto-route to cloud if enabled and prompt exceeds this char length
 cloud_escalation_chars = 6000
+# "auto" (only attach tools matching the prompt -> ~10-20x faster CPU prefill), "all", or "none"
+tool_mode = "auto"
+# Keep only the most recent N messages in prompt history to keep local prefill fast
+max_history_messages = 6
 
 [tools]
 # Directories the filesystem tool is allowed to read/write
@@ -90,6 +98,8 @@ piper_voice = "en_US-lessac-medium"
 voices_dir = "~/.myjarvis/voices"
 sample_rate = 16000
 silence_threshold = 0.015
-silence_duration_seconds = 1.4
-max_record_seconds = 20.0
+silence_duration_seconds = 0.85
+max_record_seconds = 15.0
+max_tokens = 140
+preload_models = true
 speak_replies = true

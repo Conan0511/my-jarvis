@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from pydantic_ai import Agent, RunContext
+from pydantic_ai.messages import ModelMessage, ModelRequest, ToolReturnPart
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 
@@ -18,6 +20,97 @@ from myjarvis.tools.filesystem import PathAccessError, ScopedFilesystem
 from myjarvis.tools.shell import ConfirmFn, ShellRunner
 from myjarvis.tools.web import fetch_webpage as _fetch_webpage
 from myjarvis.tools.web import search_web as _search_web
+
+ALL_TOOL_GROUPS: frozenset[str] = frozenset(
+    {"filesystem", "shell", "memory", "rag", "skills", "web"}
+)
+
+# Lightweight intent regexes so casual prompts send 0 tool schemas (~10-20x faster CPU prefill).
+_GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
+    "filesystem": re.compile(
+        r"\b(file|files|folder|folders|dir|directory|directories|read|write|create|edit|"
+        r"summarize|review|code|repo|repository|project|workspace|path|list_directory|"
+        r"read_file|write_file)\b|\.(py|md|toml|json|ts|tsx|js|txt|yaml|yml|sh|sql)\b|/",
+        re.IGNORECASE,
+    ),
+    "shell": re.compile(
+        r"\b(shell|bash|terminal|command|run|execute|pytest|git|pip|npm|uv|ls|grep|curl|"
+        r"run_shell|script|compile|build|test|tests)\b",
+        re.IGNORECASE,
+    ),
+    "memory": re.compile(
+        r"\b(remember|recall|memory|memories|forget|preference|preferences|prefer|"
+        r"about me|my name|save this|remember_fact|recall_memories)\b",
+        re.IGNORECASE,
+    ),
+    "rag": re.compile(
+        r"\b(notes|note|knowledge|indexed|rag|docs|document|documents|citation|citations|"
+        r"search my|my files|search_knowledge_base)\b",
+        re.IGNORECASE,
+    ),
+    "skills": re.compile(
+        r"\b(skill|skills|workflow|load_skill|list_skills|deep-research|code-reviewer|"
+        r"daily-planner)\b",
+        re.IGNORECASE,
+    ),
+    "web": re.compile(
+        r"\b(search|web|internet|online|google|duckduckgo|news|weather|latest|"
+        r"price|website|webpage|url|fetch|lookup|look up|search_web|fetch_webpage)\b"
+        r"|https?://",
+        re.IGNORECASE,
+    ),
+}
+
+
+def select_tool_groups(
+    prompt: str,
+    *,
+    tool_mode: str = "auto",
+    pinned_skill: str | None = None,
+) -> set[str]:
+    """
+    Pick only the tool groups relevant to `prompt` to keep local CPU prompt prefill fast.
+
+    - `tool_mode == "none"` -> empty set (0 tool schemas sent)
+    - `tool_mode == "all"` or pinned skill active -> all tool groups
+    - `tool_mode == "auto"` -> only matching groups (0 for casual chat/Q&A!)
+    """
+    mode = tool_mode.strip().lower()
+    if mode == "none":
+        return set()
+    if mode == "all" or pinned_skill:
+        return set(ALL_TOOL_GROUPS)
+
+    matched: set[str] = set()
+    for group, pattern in _GROUP_PATTERNS.items():
+        if pattern.search(prompt):
+            matched.add(group)
+    return matched
+
+
+def trim_message_history(
+    messages: list[ModelMessage] | None,
+    *,
+    max_messages: int = 6,
+) -> list[ModelMessage]:
+    """
+    Keep only the most recent `max_messages` entries, ensuring history starts cleanly
+    on a non-tool-return `ModelRequest` so local prefill never balloons.
+    """
+    if not messages or max_messages <= 0:
+        return []
+    if len(messages) <= max_messages:
+        return list(messages)
+
+    trimmed = list(messages[-max_messages:])
+    while trimmed:
+        first = trimmed[0]
+        if isinstance(first, ModelRequest) and not any(
+            isinstance(part, ToolReturnPart) for part in first.parts
+        ):
+            break
+        trimmed.pop(0)
+    return trimmed
 
 
 @dataclass(slots=True)
@@ -87,19 +180,33 @@ def create_assistant(
     config: JarvisConfig,
     *,
     model: Model | str | None = None,
+    tool_groups: set[str] | frozenset[str] | None = None,
+    voice_mode: bool = False,
 ) -> Agent[AgentDeps, str]:
-    """Build the core PydanticAI personal assistant with local tools, memory, RAG, and skills."""
-    base_instructions = (
-        f"You are {config.agent.name}, a helpful, concise, local-first personal AI assistant "
-        "running on the user's own computer.\n"
-        "- Use your local tools when the user asks about files, projects, commands, personal docs, or web info.\n"
-        "- Use `search_knowledge_base` to retrieve citation-backed excerpts from indexed local documents.\n"
-        "- Use `remember_fact` when the user shares a durable preference or personal fact worth remembering.\n"
-        "- Use `load_skill` when a task matches a skill in the skills catalog.\n"
-        "- Be transparent about actions taken and never invent file contents or command output.\n"
-        "- Respect filesystem and shell safety boundaries; if an action is denied or blocked, "
-        "explain why concisely."
-    )
+    """
+    Build the core PydanticAI personal assistant.
+
+    Pass `tool_groups` (e.g. from `select_tool_groups`) to attach only relevant tool schemas
+    and dramatically cut prompt prefill latency on CPU-only hardware. When `tool_groups=None`,
+    all enabled tools are registered.
+    """
+    active_groups = ALL_TOOL_GROUPS if tool_groups is None else set(tool_groups)
+
+    if voice_mode:
+        base_instructions = (
+            f"You are {config.agent.name}, a fast local voice assistant. "
+            "Reply in 1 to 3 short, natural spoken sentences without Markdown formatting."
+        )
+    elif not active_groups:
+        base_instructions = (
+            f"You are {config.agent.name}, a concise, helpful local-first personal AI assistant."
+        )
+    else:
+        base_instructions = (
+            f"You are {config.agent.name}, a concise, local-first personal AI assistant.\n"
+            "- Use your attached tools when needed and never invent file contents or command output.\n"
+            "- Respect filesystem and shell safety boundaries."
+        )
 
     agent: Agent[AgentDeps, str] = Agent(
         model=model,
@@ -117,115 +224,127 @@ def create_assistant(
         content = path.read_text(encoding="utf-8", errors="replace").strip()
         if not content:
             return ""
-        return "Learned guidelines from previous local optimization:\n\n" + content
+        return "Learned guidelines:\n" + content
 
     @agent.instructions
     def inject_long_term_memories(ctx: RunContext[AgentDeps]) -> str:
         if ctx.deps.memory is None:
             return ""
-        return ctx.deps.memory.format_for_prompt(limit=20)
+        limit = 5 if voice_mode else 12
+        return ctx.deps.memory.format_for_prompt(limit=limit)
 
-    @agent.instructions
-    def inject_skills_catalog(ctx: RunContext[AgentDeps]) -> str:
-        if ctx.deps.skills is None:
-            return ""
-        blocks: list[str] = []
-        catalog_text = ctx.deps.skills.format_catalog_for_prompt()
-        if catalog_text:
-            blocks.append(catalog_text)
-        if ctx.deps.pinned_skill:
-            pinned = ctx.deps.skills.get(ctx.deps.pinned_skill)
-            if pinned is not None:
-                blocks.append(
-                    "Active pinned skill (follow these instructions closely):\n\n"
-                    + pinned.render_for_agent()
-                )
-        return "\n\n".join(blocks)
+    if "skills" in active_groups:
 
-    @agent.tool
-    def list_directory(ctx: RunContext[AgentDeps], path: str = ".") -> str:
-        """List files and subdirectories inside an allowed directory path."""
-        try:
-            return ctx.deps.fs.list_dir(path)
-        except PathAccessError as exc:
-            return str(exc)
+        @agent.instructions
+        def inject_skills_catalog(ctx: RunContext[AgentDeps]) -> str:
+            if ctx.deps.skills is None:
+                return ""
+            blocks: list[str] = []
+            catalog_text = ctx.deps.skills.format_catalog_for_prompt()
+            if catalog_text:
+                blocks.append(catalog_text)
+            if ctx.deps.pinned_skill:
+                pinned = ctx.deps.skills.get(ctx.deps.pinned_skill)
+                if pinned is not None:
+                    blocks.append(
+                        "Active pinned skill:\n\n" + pinned.render_for_agent()
+                    )
+            return "\n\n".join(blocks)
 
-    @agent.tool
-    def read_file(ctx: RunContext[AgentDeps], path: str) -> str:
-        """Read a UTF-8 text file inside an allowed directory."""
-        try:
-            return ctx.deps.fs.read_file(path)
-        except PathAccessError as exc:
-            return str(exc)
+    if "filesystem" in active_groups:
 
-    @agent.tool
-    def write_file(ctx: RunContext[AgentDeps], path: str, content: str) -> str:
-        """Write text content to a file inside an allowed directory (creates parent dirs)."""
-        try:
-            return ctx.deps.fs.write_file(path, content)
-        except PathAccessError as exc:
-            return str(exc)
+        @agent.tool
+        def list_directory(ctx: RunContext[AgentDeps], path: str = ".") -> str:
+            """List files and subdirectories inside an allowed directory path."""
+            try:
+                return ctx.deps.fs.list_dir(path)
+            except PathAccessError as exc:
+                return str(exc)
 
-    @agent.tool
-    async def run_shell(ctx: RunContext[AgentDeps], command: str) -> str:
-        """Execute a shell command in the workspace (subject to safety rules and confirmation)."""
-        return await ctx.deps.shell.run(command)
+        @agent.tool
+        def read_file(ctx: RunContext[AgentDeps], path: str) -> str:
+            """Read a UTF-8 text file inside an allowed directory."""
+            try:
+                return ctx.deps.fs.read_file(path)
+            except PathAccessError as exc:
+                return str(exc)
 
-    @agent.tool
-    def remember_fact(
-        ctx: RunContext[AgentDeps], fact: str, category: str = "general"
-    ) -> str:
-        """Save a durable user preference or personal fact to long-term memory."""
-        if ctx.deps.memory is None:
-            return "Memory storage is not configured."
-        record = ctx.deps.memory.add(fact, category=category)
-        return f"Saved memory #{record.id} ({record.category}): {record.content}"
+        @agent.tool
+        def write_file(ctx: RunContext[AgentDeps], path: str, content: str) -> str:
+            """Write text content to a file inside an allowed directory."""
+            try:
+                return ctx.deps.fs.write_file(path, content)
+            except PathAccessError as exc:
+                return str(exc)
 
-    @agent.tool
-    def recall_memories(ctx: RunContext[AgentDeps], query: str = "") -> str:
-        """Search saved long-term user memories by keyword (or list recent ones if empty)."""
-        if ctx.deps.memory is None:
-            return "Memory storage is not configured."
-        records = ctx.deps.memory.search(query, limit=10)
-        if not records:
-            return "No matching memories found."
-        return "\n".join(f"- #{r.id} ({r.category}) {r.content}" for r in records)
+    if "shell" in active_groups:
 
-    @agent.tool
-    async def search_knowledge_base(
-        ctx: RunContext[AgentDeps], query: str, top_k: int = 5
-    ) -> str:
-        """Search indexed local documents using semantic vector search and return citations."""
-        if ctx.deps.rag is None:
-            return "Local knowledge base is not configured."
-        try:
-            hits = await ctx.deps.rag.search(query, top_k=min(max(top_k, 1), 15))
-            return LocalRAG.format_hits(hits)
-        except Exception as exc:
-            return f"Knowledge base search failed: {exc}"
+        @agent.tool
+        async def run_shell(ctx: RunContext[AgentDeps], command: str) -> str:
+            """Execute a shell command in the workspace (subject to safety rules)."""
+            return await ctx.deps.shell.run(command)
 
-    @agent.tool
-    def list_skills(ctx: RunContext[AgentDeps], query: str = "") -> str:
-        """List available on-demand Markdown skills (optionally filtered by keyword)."""
-        if ctx.deps.skills is None:
-            return "Skills catalog is not configured."
-        found = ctx.deps.skills.search(query) if query.strip() else ctx.deps.skills.list_skills()
-        if not found:
-            return "No matching skills found."
-        return "\n".join(f"- {s.name}: {s.description}" for s in found)
+    if "memory" in active_groups:
 
-    @agent.tool
-    def load_skill(ctx: RunContext[AgentDeps], name: str) -> str:
-        """Load the full instructions for a named skill from the skills catalog."""
-        if ctx.deps.skills is None:
-            return "Skills catalog is not configured."
-        skill = ctx.deps.skills.get(name)
-        if skill is None:
-            available = ", ".join(s.name for s in ctx.deps.skills.list_skills()) or "(none)"
-            return f"Skill '{name}' not found. Available skills: {available}"
-        return skill.render_for_agent()
+        @agent.tool
+        def remember_fact(
+            ctx: RunContext[AgentDeps], fact: str, category: str = "general"
+        ) -> str:
+            """Save a durable user preference or personal fact to long-term memory."""
+            if ctx.deps.memory is None:
+                return "Memory storage is not configured."
+            record = ctx.deps.memory.add(fact, category=category)
+            return f"Saved memory #{record.id} ({record.category}): {record.content}"
 
-    if config.tools.allow_web_fetch:
+        @agent.tool
+        def recall_memories(ctx: RunContext[AgentDeps], query: str = "") -> str:
+            """Search saved long-term user memories by keyword."""
+            if ctx.deps.memory is None:
+                return "Memory storage is not configured."
+            records = ctx.deps.memory.search(query, limit=10)
+            if not records:
+                return "No matching memories found."
+            return "\n".join(f"- #{r.id} ({r.category}) {r.content}" for r in records)
+
+    if "rag" in active_groups:
+
+        @agent.tool
+        async def search_knowledge_base(
+            ctx: RunContext[AgentDeps], query: str, top_k: int = 5
+        ) -> str:
+            """Search indexed local documents using semantic vector search."""
+            if ctx.deps.rag is None:
+                return "Local knowledge base is not configured."
+            try:
+                hits = await ctx.deps.rag.search(query, top_k=min(max(top_k, 1), 15))
+                return LocalRAG.format_hits(hits)
+            except Exception as exc:
+                return f"Knowledge base search failed: {exc}"
+
+    if "skills" in active_groups:
+
+        @agent.tool
+        def list_skills(ctx: RunContext[AgentDeps], query: str = "") -> str:
+            """List available on-demand Markdown skills."""
+            if ctx.deps.skills is None:
+                return "Skills catalog is not configured."
+            found = ctx.deps.skills.search(query) if query.strip() else ctx.deps.skills.list_skills()
+            if not found:
+                return "No matching skills found."
+            return "\n".join(f"- {s.name}: {s.description}" for s in found)
+
+        @agent.tool
+        def load_skill(ctx: RunContext[AgentDeps], name: str) -> str:
+            """Load the full instructions for a named skill."""
+            if ctx.deps.skills is None:
+                return "Skills catalog is not configured."
+            skill = ctx.deps.skills.get(name)
+            if skill is None:
+                available = ", ".join(s.name for s in ctx.deps.skills.list_skills()) or "(none)"
+                return f"Skill '{name}' not found. Available skills: {available}"
+            return skill.render_for_agent()
+
+    if "web" in active_groups and config.tools.allow_web_fetch:
 
         @agent.tool
         async def search_web(

@@ -9,7 +9,13 @@ from typing import Literal
 
 from pydantic_ai.models import Model
 
-from myjarvis.agents.assistant import build_deps, build_usage_limits, create_assistant
+from myjarvis.agents.assistant import (
+    build_deps,
+    build_usage_limits,
+    create_assistant,
+    select_tool_groups,
+    trim_message_history,
+)
 from myjarvis.core.config import JarvisConfig
 from myjarvis.core.router import ModelRouter
 from myjarvis.mcp.manager import MCPManager
@@ -80,6 +86,17 @@ class VoiceAssistantLoop:
         )
         self.on_status = on_status or (lambda _msg: None)
 
+    async def warmup(self) -> None:
+        """Pre-load Whisper STT and keep Ollama warm in RAM so the first voice turn is fast."""
+        if not self.config.voice.preload_models:
+            return
+        if isinstance(self.stt, LocalWhisperSTT):
+            self.on_status(f"Pre-loading Whisper STT ({self.config.voice.whisper_model})...")
+            self.stt._ensure_model()
+        if self.injected_model is None and not self.force_cloud:
+            self.on_status(f"Warming local LLM ({self.model_override or self.config.local.model})...")
+            await ModelRouter(self.config).warmup_local_model(self.model_override)
+
     async def process_text_turn(self, transcript: str) -> VoiceTurnResult:
         """Send a transcribed voice utterance through MyJarvis, persist history/traces, and speak."""
         cleaned = transcript.strip()
@@ -87,7 +104,11 @@ class VoiceAssistantLoop:
             raise ValueError("Empty voice transcript.")
 
         sessions = SessionStore(self.db)
-        history = sessions.load_messages(self.session_id)
+        full_history = sessions.load_messages(self.session_id)
+        prompt_history = trim_message_history(
+            full_history,
+            max_messages=min(self.config.agent.max_history_messages, 4),
+        )
 
         if self.injected_model is not None:
             chosen_model: Model = self.injected_model
@@ -101,6 +122,7 @@ class VoiceAssistantLoop:
                 force_cloud=self.force_cloud,
                 force_local=self.force_local,
                 model_override=self.model_override,
+                max_tokens=self.config.voice.max_tokens,
             )
             chosen_model = decision.model
             route_target = decision.target
@@ -118,22 +140,32 @@ class VoiceAssistantLoop:
             skills=skills_catalog,
             pinned_skill=self.pinned_skill,
         )
-        agent = create_assistant(self.config, model=chosen_model)
-        mcp_toolsets = MCPManager(self.config).build_toolsets()
+        tool_groups = select_tool_groups(
+            cleaned,
+            tool_mode=self.config.agent.tool_mode,
+            pinned_skill=self.pinned_skill,
+        )
+        agent = create_assistant(
+            self.config,
+            model=chosen_model,
+            tool_groups=tool_groups,
+            voice_mode=True,
+        )
+        mcp_toolsets = MCPManager(self.config).build_toolsets() if tool_groups else []
 
         started = time.perf_counter()
         result = await agent.run(
             cleaned,
             deps=deps,
-            message_history=history,
+            message_history=prompt_history,
             usage_limits=build_usage_limits(self.config),
             toolsets=mcp_toolsets or None,
         )
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         response_text = result.output
-        all_messages = list(result.all_messages())
         new_messages = list(result.new_messages())
+        all_messages = [*full_history, *new_messages]
         usage = result.usage
 
         sessions.save_messages(self.session_id, all_messages)

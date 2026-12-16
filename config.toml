@@ -5,6 +5,8 @@
 base_url = "http://localhost:11434/v1"
 model = "qwen2.5:3b"
 api_key = "ollama"
+keep_alive = "30m"
+max_tokens = 384
 
 [cloud]
 enabled = false
@@ -16,6 +18,8 @@ api_key_env = "MYJARVIS_CLOUD_API_KEY"
 name = "Jarvis"
 max_tool_steps = 8
 cloud_escalation_chars = 6000
+tool_mode = "auto"
+max_history_messages = 6
 
 [tools]
 allowed_paths = ["."]
@@ -63,6 +67,8 @@ piper_voice = "en_US-lessac-medium"
 voices_dir = "~/.myjarvis/voices"
 sample_rate = 16000
 silence_threshold = 0.015
-silence_duration_seconds = 1.4
-max_record_seconds = 20.0
+silence_duration_seconds = 0.85
+max_record_seconds = 15.0
+max_tokens = 140
+preload_models = true
 speak_replies = true

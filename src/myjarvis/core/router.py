@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import httpx
-from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from myjarvis.core.config import JarvisConfig
@@ -39,15 +39,27 @@ class ModelRouter:
     def __init__(self, config: JarvisConfig) -> None:
         self.config = config
 
-    def build_local_model(self, model_override: str | None = None) -> OpenAIChatModel:
+    def build_local_model(
+        self,
+        model_override: str | None = None,
+        *,
+        max_tokens: int | None = None,
+    ) -> OpenAIChatModel:
         model_name = model_override or self.config.local.model
         provider = OpenAIProvider(
             base_url=self.config.local.base_url,
             api_key=self.config.local.api_key or "ollama",
         )
-        return OpenAIChatModel(model_name, provider=provider)
+        token_cap = max_tokens if max_tokens is not None else self.config.local.max_tokens
+        settings = OpenAIChatModelSettings(max_tokens=token_cap)
+        return OpenAIChatModel(model_name, provider=provider, settings=settings)
 
-    def build_cloud_model(self, model_override: str | None = None) -> OpenAIChatModel:
+    def build_cloud_model(
+        self,
+        model_override: str | None = None,
+        *,
+        max_tokens: int | None = None,
+    ) -> OpenAIChatModel:
         api_key = self.config.cloud.api_key
         if not api_key:
             raise RuntimeError(
@@ -59,7 +71,8 @@ class ModelRouter:
             base_url=self.config.cloud.base_url,
             api_key=api_key,
         )
-        return OpenAIChatModel(model_name, provider=provider)
+        settings = OpenAIChatModelSettings(max_tokens=max_tokens) if max_tokens else None
+        return OpenAIChatModel(model_name, provider=provider, settings=settings)
 
     def decide(
         self,
@@ -68,6 +81,7 @@ class ModelRouter:
         force_cloud: bool = False,
         force_local: bool = False,
         model_override: str | None = None,
+        max_tokens: int | None = None,
     ) -> RouteDecision:
         if force_cloud and force_local:
             raise ValueError("Cannot specify both force_cloud and force_local.")
@@ -79,7 +93,7 @@ class ModelRouter:
                     f"Set [cloud] enabled = true in config.toml and export "
                     f"{self.config.cloud.api_key_env}."
                 )
-            model = self.build_cloud_model(model_override)
+            model = self.build_cloud_model(model_override, max_tokens=max_tokens)
             return RouteDecision(
                 target="cloud",
                 model_name=model_override or self.config.cloud.model,
@@ -94,7 +108,7 @@ class ModelRouter:
             and self.config.cloud.api_key
             and len(prompt) >= self.config.agent.cloud_escalation_chars
         ):
-            model = self.build_cloud_model(model_override)
+            model = self.build_cloud_model(model_override, max_tokens=max_tokens)
             return RouteDecision(
                 target="cloud",
                 model_name=model_override or self.config.cloud.model,
@@ -106,7 +120,7 @@ class ModelRouter:
                 model=model,
             )
 
-        model = self.build_local_model(model_override)
+        model = self.build_local_model(model_override, max_tokens=max_tokens)
         return RouteDecision(
             target="local",
             model_name=model_override or self.config.local.model,
@@ -114,6 +128,30 @@ class ModelRouter:
             reason="local-first default",
             model=model,
         )
+
+    async def warmup_local_model(
+        self,
+        model_override: str | None = None,
+        timeout: float = 60.0,
+    ) -> bool:
+        """Load the local Ollama model into RAM and keep it warm to prevent cold reloads."""
+        base = self.config.local.base_url.rstrip("/")
+        ollama_root = base[:-3] if base.endswith("/v1") else base
+        model_name = model_override or self.config.local.model
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(
+                    f"{ollama_root}/api/generate",
+                    json={
+                        "model": model_name,
+                        "prompt": "",
+                        "keep_alive": self.config.local.keep_alive,
+                        "stream": False,
+                    },
+                )
+                return resp.status_code == 200
+        except Exception:
+            return False
 
     async def check_local_health(self, timeout: float = 3.0) -> LocalHealthStatus:
         """Check whether the local OpenAI-compatible/Ollama server is reachable."""

@@ -17,7 +17,13 @@ from rich.panel import Panel
 from rich.prompt import Confirm
 from rich.table import Table
 
-from myjarvis.agents.assistant import build_deps, build_usage_limits, create_assistant
+from myjarvis.agents.assistant import (
+    build_deps,
+    build_usage_limits,
+    create_assistant,
+    select_tool_groups,
+    trim_message_history,
+)
 from myjarvis.core.config import JarvisConfig, load_config
 from myjarvis.core.router import ModelRouter
 from myjarvis.evals.bench import BenchStore, run_benchmark
@@ -88,6 +94,7 @@ async def _run_turn(
     session_id: str | None = None,
     message_history: list | None = None,
     pinned_skill: str | None = None,
+    tool_mode: str | None = None,
 ) -> tuple[list, int]:
     router = ModelRouter(cfg)
     decision = router.decide(
@@ -97,12 +104,20 @@ async def _run_turn(
         model_override=model_override,
     )
 
+    effective_tool_mode = tool_mode or cfg.agent.tool_mode
+    tool_groups = select_tool_groups(
+        prompt,
+        tool_mode=effective_tool_mode,
+        pinned_skill=pinned_skill,
+    )
+    mcp_toolsets = MCPManager(cfg).build_toolsets() if tool_groups else []
+
     skill_note = f" • skill: {pinned_skill}" if pinned_skill else ""
-    mcp_toolsets = MCPManager(cfg).build_toolsets()
+    tools_note = f" • tools: {','.join(sorted(tool_groups))}" if tool_groups else " • fast (no tools)"
     mcp_note = f" • mcp: {len(mcp_toolsets)}" if mcp_toolsets else ""
     console.print(
         f"[dim]route: {decision.target} • {decision.model_name} ({decision.reason})"
-        f"{skill_note}{mcp_note}[/dim]"
+        f"{tools_note}{skill_note}{mcp_note}[/dim]"
     )
 
     confirm_fn = (lambda _: True) if auto_confirm else _confirm_shell_command
@@ -114,15 +129,20 @@ async def _run_turn(
         skills=skills_catalog,
         pinned_skill=pinned_skill,
     )
-    agent = create_assistant(cfg, model=decision.model)
+    agent = create_assistant(cfg, model=decision.model, tool_groups=tool_groups)
     limits = build_usage_limits(cfg)
+    full_history = list(message_history or [])
+    prompt_history = trim_message_history(
+        full_history,
+        max_messages=cfg.agent.max_history_messages,
+    )
 
     started = time.perf_counter()
     try:
         async with agent.run_stream(
             prompt,
             deps=deps,
-            message_history=message_history,
+            message_history=prompt_history,
             usage_limits=limits,
             toolsets=mcp_toolsets or None,
         ) as result:
@@ -133,8 +153,8 @@ async def _run_turn(
             console.print()
 
             response_text = "".join(collected)
-            all_messages = list(result.all_messages())
             new_messages = list(result.new_messages())
+            all_messages = [*full_history, *new_messages]
             usage = result.usage
     except Exception as exc:
         console.print(_format_connection_hint(cfg, exc))
@@ -171,6 +191,9 @@ def ask(
     local: bool = typer.Option(False, "--local", help="Force local model."),
     model: str | None = typer.Option(None, "--model", "-m", help="Override model name."),
     skill: str | None = typer.Option(None, "--skill", help="Pin a named Markdown skill."),
+    tools: str | None = typer.Option(
+        None, "--tools", help="Tool loading mode: 'auto' (fast), 'all', or 'none'."
+    ),
     session: str | None = typer.Option(
         None, "--session", "-s", help="Optional session ID to load and save history."
     ),
@@ -198,6 +221,7 @@ def ask(
             session_id=session,
             message_history=history,
             pinned_skill=skill,
+            tool_mode=tools,
         )
     )
 
@@ -227,6 +251,11 @@ def chat(
     last_trace_id: int | None = None
 
     restored_note = f"Restored **{len(history)}** messages." if history else "Fresh session."
+    if not force_cloud:
+        threading.Thread(
+            target=lambda: asyncio.run(ModelRouter(cfg).warmup_local_model(model)),
+            daemon=True,
+        ).start()
     console.print(
         Panel(
             Markdown(
@@ -1062,6 +1091,7 @@ def voice(
     )
 
     try:
+        asyncio.run(loop.warmup())
         if mode == "once":
             turn = asyncio.run(loop.listen_once(require_wake_word=False))
             if turn:

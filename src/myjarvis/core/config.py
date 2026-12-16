@@ -13,6 +13,8 @@ class LocalModelConfig(BaseModel):
     base_url: str = "http://localhost:11434/v1"
     model: str = "qwen2.5:3b"
     api_key: str = "ollama"
+    keep_alive: str = "30m"
+    max_tokens: int = Field(default=384, ge=32, le=8192)
 
 
 class CloudModelConfig(BaseModel):
@@ -31,6 +33,8 @@ class AgentConfig(BaseModel):
     name: str = "Jarvis"
     max_tool_steps: int = Field(default=8, ge=1, le=50)
     cloud_escalation_chars: int = Field(default=6000, ge=100)
+    tool_mode: str = "auto"  # "auto" | "all" | "none"
+    max_history_messages: int = Field(default=6, ge=0, le=100)
 
 
 class ToolsConfig(BaseModel):
@@ -133,8 +137,10 @@ class VoiceConfig(BaseModel):
     voices_dir: str = "~/.myjarvis/voices"
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
     silence_threshold: float = Field(default=0.015, ge=0.001, le=0.5)
-    silence_duration_seconds: float = Field(default=1.4, ge=0.3, le=10.0)
-    max_record_seconds: float = Field(default=20.0, ge=2.0, le=120.0)
+    silence_duration_seconds: float = Field(default=0.85, ge=0.3, le=10.0)
+    max_record_seconds: float = Field(default=15.0, ge=2.0, le=120.0)
+    max_tokens: int = Field(default=140, ge=32, le=2048)
+    preload_models: bool = True
     speak_replies: bool = True
 
     def resolved_voices_dir(self) -> Path:
