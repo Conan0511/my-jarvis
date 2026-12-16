@@ -1,0 +1,305 @@
+"""Cross-backend local audio recording/playback (sounddevice or PipeWire/ALSA) and Energy VAD."""
+
+from __future__ import annotations
+
+import array
+import io
+import math
+import shutil
+import subprocess
+import tempfile
+import wave
+from collections import deque
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(slots=True)
+class AudioBackends:
+    recorder: str | None  # "sounddevice" | "pw-record" | "arecord" | None
+    player: str | None  # "sounddevice" | "pw-play" | "paplay" | "aplay" | None
+
+
+def _sounddevice_available() -> bool:
+    try:
+        import sounddevice  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def detect_audio_backends() -> AudioBackends:
+    """Detect the best available microphone recorder and speaker player on this OS."""
+    sd_ok = _sounddevice_available()
+
+    if sd_ok:
+        recorder = "sounddevice"
+        player = "sounddevice"
+    else:
+        if shutil.which("pw-record"):
+            recorder = "pw-record"
+        elif shutil.which("arecord"):
+            recorder = "arecord"
+        else:
+            recorder = None
+
+        if shutil.which("pw-play"):
+            player = "pw-play"
+        elif shutil.which("paplay"):
+            player = "paplay"
+        elif shutil.which("aplay"):
+            player = "aplay"
+        else:
+            player = None
+
+    return AudioBackends(recorder=recorder, player=player)
+
+
+def pcm16_rms(frame: bytes) -> float:
+    """Compute normalized RMS amplitude in [0.0, 1.0] for signed 16-bit little-endian PCM."""
+    if len(frame) < 2:
+        return 0.0
+    usable = frame[: len(frame) - (len(frame) % 2)]
+    samples = array.array("h")
+    samples.frombytes(usable)
+    if not samples:
+        return 0.0
+    mean_sq = sum(s * s for s in samples) / len(samples)
+    return min(1.0, math.sqrt(mean_sq) / 32768.0)
+
+
+def pcm16_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 16000) -> bytes:
+    """Wrap raw 16-bit mono PCM bytes in a WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def synthesize_chime_wav(*, freq_hz: float = 660.0, duration_s: float = 0.14, sample_rate: int = 16000) -> bytes:
+    """Generate a gentle short sine-wave acknowledgment chime as WAV bytes."""
+    total_samples = int(sample_rate * duration_s)
+    samples = array.array("h")
+    for i in range(total_samples):
+        t = i / sample_rate
+        # Smooth attack/decay envelope to avoid clicks
+        env = math.sin(math.pi * i / max(total_samples - 1, 1))
+        val = int(0.22 * 32767 * env * math.sin(2.0 * math.pi * freq_hz * t))
+        samples.append(val)
+    return pcm16_to_wav_bytes(samples.tobytes(), sample_rate=sample_rate)
+
+
+def capture_utterance_from_frames(
+    frames: Iterable[bytes],
+    *,
+    frame_ms: int = 100,
+    silence_threshold: float = 0.015,
+    silence_duration_s: float = 1.4,
+    max_record_s: float = 20.0,
+    wait_for_speech_s: float | None = 8.0,
+    pre_roll_ms: int = 300,
+) -> bytes:
+    """
+    Energy-based VAD state machine over fixed-size PCM16 frames.
+
+    Waits for speech above `silence_threshold`, preserves `pre_roll_ms` leading audio,
+    then stops once `silence_duration_s` of quiet passes or `max_record_s` is reached.
+    Returns empty bytes if no speech occurs within `wait_for_speech_s`.
+    """
+    pre_roll_frames = max(1, pre_roll_ms // frame_ms)
+    silence_frames_needed = max(1, int(round((silence_duration_s * 1000.0) / frame_ms)))
+    max_record_frames = max(1, int(round((max_record_s * 1000.0) / frame_ms)))
+    max_wait_frames = (
+        max(1, int(round((wait_for_speech_s * 1000.0) / frame_ms)))
+        if wait_for_speech_s is not None
+        else None
+    )
+
+    ring: deque[bytes] = deque(maxlen=pre_roll_frames)
+    recorded: list[bytes] = []
+    speaking = False
+    silent_frames = 0
+    wait_frames = 0
+
+    for frame in frames:
+        if not frame:
+            break
+        energy = pcm16_rms(frame)
+
+        if not speaking:
+            if energy >= silence_threshold:
+                speaking = True
+                recorded.extend(ring)
+                recorded.append(frame)
+                silent_frames = 0
+            else:
+                ring.append(frame)
+                wait_frames += 1
+                if max_wait_frames is not None and wait_frames >= max_wait_frames:
+                    return b""
+        else:
+            recorded.append(frame)
+            if energy < silence_threshold:
+                silent_frames += 1
+            else:
+                silent_frames = 0
+
+            if silent_frames >= silence_frames_needed or len(recorded) >= max_record_frames:
+                break
+
+    return b"".join(recorded) if speaking else b""
+
+
+class AudioRecorder:
+    """Streams 16kHz mono PCM16 frames from the local microphone and captures VAD utterances."""
+
+    def __init__(self, *, sample_rate: int = 16000, frame_ms: int = 100) -> None:
+        self.sample_rate = sample_rate
+        self.frame_ms = frame_ms
+        self.samples_per_frame = int(sample_rate * frame_ms / 1000)
+        self.bytes_per_frame = self.samples_per_frame * 2  # s16le mono
+        self.backend = detect_audio_backends().recorder
+
+    def _stream_frames_sounddevice(self) -> Iterator[bytes]:
+        import sounddevice as sd
+
+        with sd.RawInputStream(
+            samplerate=self.sample_rate,
+            channels=1,
+            dtype="int16",
+            blocksize=self.samples_per_frame,
+        ) as stream:
+            while True:
+                data, _overflow = stream.read(self.samples_per_frame)
+                yield bytes(data)
+
+    def _stream_frames_subprocess(self, cmd: list[str]) -> Iterator[bytes]:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        try:
+            while True:
+                chunk = proc.stdout.read(self.bytes_per_frame)
+                if not chunk or len(chunk) < self.bytes_per_frame:
+                    break
+                yield chunk
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def iter_frames(self) -> Iterator[bytes]:
+        if self.backend == "sounddevice":
+            yield from self._stream_frames_sounddevice()
+        elif self.backend == "pw-record":
+            cmd = [
+                "pw-record",
+                "--format",
+                "s16",
+                "--rate",
+                str(self.sample_rate),
+                "--channels",
+                "1",
+                "-",
+            ]
+            yield from self._stream_frames_subprocess(cmd)
+        elif self.backend == "arecord":
+            cmd = [
+                "arecord",
+                "-q",
+                "-f",
+                "S16_LE",
+                "-r",
+                str(self.sample_rate),
+                "-c",
+                "1",
+                "-t",
+                "raw",
+                "-",
+            ]
+            yield from self._stream_frames_subprocess(cmd)
+        else:
+            raise RuntimeError(
+                "No microphone recording backend found. Install `libportaudio2` (for sounddevice) "
+                "or ensure `pw-record` / `arecord` is available."
+            )
+
+    def record_utterance(
+        self,
+        *,
+        silence_threshold: float = 0.015,
+        silence_duration_s: float = 1.4,
+        max_record_s: float = 20.0,
+        wait_for_speech_s: float | None = 8.0,
+    ) -> bytes:
+        return capture_utterance_from_frames(
+            self.iter_frames(),
+            frame_ms=self.frame_ms,
+            silence_threshold=silence_threshold,
+            silence_duration_s=silence_duration_s,
+            max_record_s=max_record_s,
+            wait_for_speech_s=wait_for_speech_s,
+        )
+
+
+class AudioPlayer:
+    """Plays WAV audio bytes via sounddevice or PipeWire/PulseAudio/ALSA CLI tools."""
+
+    def __init__(self) -> None:
+        self.backend = detect_audio_backends().player
+
+    def play_wav(self, wav_bytes: bytes) -> None:
+        if not wav_bytes:
+            return
+
+        if self.backend == "sounddevice":
+            import numpy as np
+            import sounddevice as sd
+
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                sr = wf.getframerate()
+                channels = wf.getnchannels()
+                raw = wf.readframes(wf.getnframes())
+            pcm = np.frombuffer(raw, dtype=np.int16)
+            if channels > 1:
+                pcm = pcm.reshape(-1, channels)
+            sd.play(pcm, samplerate=sr, blocking=True)
+            return
+
+        if self.backend in {"pw-play", "paplay", "aplay"}:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp.write(wav_bytes)
+                tmp_path = Path(tmp.name)
+            try:
+                cmd = [self.backend, str(tmp_path)]
+                if self.backend == "aplay":
+                    cmd = ["aplay", "-q", str(tmp_path)]
+                subprocess.run(
+                    cmd,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            return
+
+        raise RuntimeError(
+            "No audio playback backend found (sounddevice, pw-play, paplay, or aplay)."
+        )
+
+    def play_chime(self, *, freq_hz: float = 660.0) -> None:
+        try:
+            self.play_wav(synthesize_chime_wav(freq_hz=freq_hz))
+        except Exception:
+            pass

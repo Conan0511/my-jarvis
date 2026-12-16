@@ -1,6 +1,6 @@
 # MyJarvis
 
-A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**, **FastAPI**, **React**, and **DSPy**—inspired by OpenJarvis.
+A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**, **FastAPI**, **React**, **DSPy**, and **offline local voice**—inspired by OpenJarvis.
 
 ## Features
 
@@ -22,11 +22,17 @@ A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**,
 ### Phase 4 — FastAPI Server, Web GUI & Scheduled Morning Digest
 - **FastAPI Backend (`jarvis serve`):** REST + Server-Sent Events (SSE) streaming chat, sessions, memory, RAG search/indexing, skills, traces, briefings, and evals APIs.
 - **Bundled Vite + React + TypeScript Web UI (`jarvis gui`):** Local dark-mode dashboard served directly by FastAPI (zero Node runtime required after build).
-- **Scheduled Briefings (`APScheduler` + `jarvis digest`):** Daily `morning_digest` cron job plus custom scheduled prompt jobs stored in SQLite.
+- **Scheduled Briefings (`APScheduler` + `jarvis digest`):** Daily `morning_digest` cron job plus custom scheduled prompt jobs stored in SQLite (with optional `--speak` TTS readout).
 
 ### Phase 5 — Efficiency Benchmarking & Trace Self-Optimization
-- **Intelligence-Per-Watt Benchmarking (`jarvis bench`):** Evaluates accuracy, latency, throughput (`tok/s`), energy in Joules (Intel RAPL → battery power → configurable TDP estimate), dollar cost, and **Score/Joule** against `benchmarks/core_tasks.json` (or any custom suite).
-- **Local Self-Optimization (`jarvis optimize`):** Improves your learned system guidelines (`~/.myjarvis/learned_instructions.md`) or any Markdown skill (`--skill <name>`) from your rated local SQLite traces—supporting both the lightweight `builtin` trace-reflection policy and `dspy` (`BootstrapFewShot`), with unified diffs and automatic `.bak` backups.
+- **Intelligence-Per-Watt Benchmarking (`jarvis bench`):** Evaluates accuracy, latency, throughput (`tok/s`), energy in Joules (Intel RAPL → battery power → configurable TDP estimate), dollar cost, and **Score/Joule**.
+- **Local Self-Optimization (`jarvis optimize`):** Improves your learned system guidelines (`~/.myjarvis/learned_instructions.md`) or any Markdown skill (`--skill <name>`) from your rated local traces (`--policy builtin` or `--policy dspy`).
+
+### Phase 6 — Local Voice Activation (`jarvis voice`)
+- **Hands-Free Wake Phrase (`"Hey Jarvis"`):** Zero-CPU-at-idle Energy VAD + offline `faster-whisper` (`tiny.en`, `int8`), supporting single-breath commands like *"Hey Jarvis, what files are in this project?"*.
+- **Cross-Backend Local Audio:** Uses `sounddevice` when PortAudio is present and automatically falls back to Linux PipeWire (`pw-record`/`pw-play`) or ALSA (`arecord`/`aplay`).
+- **Offline Neural TTS:** Uses `piper-tts` (`jarvis voice-setup` downloads `en_US-lessac-medium` locally) with automatic fallback to OS `espeak-ng` / `spd-say`.
+- **Three Voice Modes:** `--mode wake` (hands-free), `--mode ptt` (push-to-talk), and `--mode once` (single voice turn), plus `jarvis speak "..."` and `jarvis digest --fresh --speak`.
 
 ## Setup
 
@@ -35,7 +41,7 @@ A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**,
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev,optimize]"
+pip install -e ".[dev,optimize,voice]"
 ```
 
 ### 2. Build the Web UI (one-time)
@@ -55,7 +61,13 @@ ollama pull qwen2.5:3b
 ollama pull nomic-embed-text
 ```
 
-### 4. Verify your environment
+### 4. Optional: download a natural Piper neural voice
+
+```bash
+jarvis voice-setup
+```
+
+### 5. Verify your environment
 
 ```bash
 jarvis doctor
@@ -64,24 +76,22 @@ jarvis doctor
 ## Usage
 
 ```bash
-# Launch the graphical Web UI + background scheduler
+# Hands-free voice activation ("Hey Jarvis, ...")
+jarvis voice
+
+# Push-to-talk voice mode
+jarvis voice --mode ptt
+
+# Spoken Morning Briefing & TTS test
+jarvis speak "Hello, Jarvis is online locally."
+jarvis digest --fresh --speak
+
+# Web dashboard + background scheduler
 jarvis gui
 
-# Run efficiency benchmarks & view history
+# Efficiency benchmarks & trace self-optimization
 jarvis bench --max-samples 4
-jarvis bench --history
-
-# Optimize system guidelines or a Markdown skill from local traces
-jarvis optimize --target system --policy builtin        # dry-run diff preview
 jarvis optimize --target system --policy builtin --apply
-jarvis optimize --skill code-reviewer --policy dspy --apply
-
-# Morning briefing, CLI chat, skills, RAG & traces
-jarvis digest --fresh
-jarvis chat --session default
-jarvis ask --skill code-reviewer "Review src/myjarvis/core/router.py"
-jarvis index ./README.md
-jarvis traces
 ```
 
 ## Roadmap
@@ -91,3 +101,4 @@ jarvis traces
 - [x] **Phase 3:** Markdown skills catalog (`skills/*.md`) and MCP connectors
 - [x] **Phase 4:** FastAPI server, Vite + React web UI (`jarvis gui`), and scheduled briefings (`morning_digest`)
 - [x] **Phase 5:** Efficiency benchmarking (`jarvis bench`) and local trace / DSPy self-optimization (`jarvis optimize`)
+- [x] **Phase 6:** Local offline voice activation (`jarvis voice`, `"Hey Jarvis"`, `faster-whisper`, `piper-tts`)

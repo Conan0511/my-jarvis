@@ -53,3 +53,16 @@ estimated_watts = 15.0
 cloud_input_cost_per_1m = 0.15
 cloud_output_cost_per_1m = 0.60
 learned_instructions_path = "~/.myjarvis/learned_instructions.md"
+
+[voice]
+wake_word = "hey_jarvis"
+wake_threshold = 0.5
+whisper_model = "tiny.en"
+whisper_compute_type = "int8"
+piper_voice = "en_US-lessac-medium"
+voices_dir = "~/.myjarvis/voices"
+sample_rate = 16000
+silence_threshold = 0.015
+silence_duration_seconds = 1.4
+max_record_seconds = 20.0
+speak_replies = true

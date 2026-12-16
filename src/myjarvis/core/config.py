@@ -124,6 +124,23 @@ class EvalsConfig(BaseModel):
         return p.resolve()
 
 
+class VoiceConfig(BaseModel):
+    wake_word: str = "hey_jarvis"
+    wake_threshold: float = Field(default=0.5, ge=0.05, le=0.99)
+    whisper_model: str = "tiny.en"
+    whisper_compute_type: str = "int8"
+    piper_voice: str = "en_US-lessac-medium"
+    voices_dir: str = "~/.myjarvis/voices"
+    sample_rate: int = Field(default=16000, ge=8000, le=48000)
+    silence_threshold: float = Field(default=0.015, ge=0.001, le=0.5)
+    silence_duration_seconds: float = Field(default=1.4, ge=0.3, le=10.0)
+    max_record_seconds: float = Field(default=20.0, ge=2.0, le=120.0)
+    speak_replies: bool = True
+
+    def resolved_voices_dir(self) -> Path:
+        return Path(self.voices_dir).expanduser().resolve()
+
+
 class JarvisConfig(BaseModel):
     local: LocalModelConfig = Field(default_factory=LocalModelConfig)
     cloud: CloudModelConfig = Field(default_factory=CloudModelConfig)
@@ -136,6 +153,7 @@ class JarvisConfig(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     evals: EvalsConfig = Field(default_factory=EvalsConfig)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
     config_path: Path | None = Field(default=None, exclude=True)
 
     def resolved_allowed_paths(self, base_dir: Path | None = None) -> list[Path]:

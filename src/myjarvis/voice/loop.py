@@ -1,0 +1,208 @@
+"""Voice-activated assistant loop connecting AudioRecorder, WakeWord, STT, Agent, and TTS."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
+
+from pydantic_ai.models import Model
+
+from myjarvis.agents.assistant import build_deps, build_usage_limits, create_assistant
+from myjarvis.core.config import JarvisConfig
+from myjarvis.core.router import ModelRouter
+from myjarvis.mcp.manager import MCPManager
+from myjarvis.memory.db import Database
+from myjarvis.memory.store import SessionStore
+from myjarvis.skills.catalog import SkillCatalog
+from myjarvis.traces.logger import TraceLogger, extract_tool_calls
+from myjarvis.voice.audio import AudioPlayer, AudioRecorder
+from myjarvis.voice.stt import LocalWhisperSTT, SpeechToText
+from myjarvis.voice.tts import LocalTTS, TextToSpeech
+from myjarvis.voice.wakeword import extract_wake_command
+
+VoiceMode = Literal["wake", "ptt", "once"]
+
+
+@dataclass(slots=True)
+class VoiceTurnResult:
+    transcript: str
+    response: str
+    trace_id: int
+    latency_ms: int
+    route_target: str
+    model_name: str
+
+
+class VoiceAssistantLoop:
+    """Runs local voice turns with wake-word activation, push-to-talk, or single-shot mode."""
+
+    def __init__(
+        self,
+        config: JarvisConfig,
+        db: Database,
+        *,
+        session_id: str = "voice",
+        pinned_skill: str | None = None,
+        force_cloud: bool = False,
+        force_local: bool = False,
+        model_override: str | None = None,
+        injected_model: Model | None = None,
+        speak_replies: bool | None = None,
+        recorder: AudioRecorder | None = None,
+        player: AudioPlayer | None = None,
+        stt: SpeechToText | None = None,
+        tts: TextToSpeech | None = None,
+        on_status: Callable[[str], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.db = db
+        self.session_id = session_id
+        self.pinned_skill = pinned_skill
+        self.force_cloud = force_cloud
+        self.force_local = force_local
+        self.model_override = model_override
+        self.injected_model = injected_model
+        self.speak_replies = (
+            config.voice.speak_replies if speak_replies is None else speak_replies
+        )
+        self.recorder = recorder or AudioRecorder(sample_rate=config.voice.sample_rate)
+        self.player = player or AudioPlayer()
+        self.stt: SpeechToText = stt or LocalWhisperSTT(
+            model_name=config.voice.whisper_model,
+            compute_type=config.voice.whisper_compute_type,
+        )
+        self.tts: TextToSpeech = tts or LocalTTS(
+            piper_voice=config.voice.piper_voice,
+            voices_dir=config.voice.resolved_voices_dir(),
+            player=self.player,
+        )
+        self.on_status = on_status or (lambda _msg: None)
+
+    async def process_text_turn(self, transcript: str) -> VoiceTurnResult:
+        """Send a transcribed voice utterance through MyJarvis, persist history/traces, and speak."""
+        cleaned = transcript.strip()
+        if not cleaned:
+            raise ValueError("Empty voice transcript.")
+
+        sessions = SessionStore(self.db)
+        history = sessions.load_messages(self.session_id)
+
+        if self.injected_model is not None:
+            chosen_model: Model = self.injected_model
+            route_target = "local"
+            model_name = self.model_override or getattr(
+                self.injected_model, "model_name", "test-model"
+            )
+        else:
+            decision = ModelRouter(self.config).decide(
+                cleaned,
+                force_cloud=self.force_cloud,
+                force_local=self.force_local,
+                model_override=self.model_override,
+            )
+            chosen_model = decision.model
+            route_target = decision.target
+            model_name = decision.model_name
+
+        base_dir = self.config.config_path.parent if self.config.config_path else None
+        skills_catalog = SkillCatalog(
+            self.config.skills.resolved_directories(base_dir=base_dir)
+        )
+        deps = build_deps(
+            self.config,
+            working_dir=base_dir,
+            confirm_fn=None,  # Avoid blocking voice loop on terminal shell prompt
+            db=self.db,
+            skills=skills_catalog,
+            pinned_skill=self.pinned_skill,
+        )
+        agent = create_assistant(self.config, model=chosen_model)
+        mcp_toolsets = MCPManager(self.config).build_toolsets()
+
+        started = time.perf_counter()
+        result = await agent.run(
+            cleaned,
+            deps=deps,
+            message_history=history,
+            usage_limits=build_usage_limits(self.config),
+            toolsets=mcp_toolsets or None,
+        )
+        latency_ms = int((time.perf_counter() - started) * 1000)
+
+        response_text = result.output
+        all_messages = list(result.all_messages())
+        new_messages = list(result.new_messages())
+        usage = result.usage
+
+        sessions.save_messages(self.session_id, all_messages)
+        trace_id = TraceLogger(self.db).log_run(
+            session_id=self.session_id,
+            route_target=route_target,
+            model_name=str(model_name),
+            prompt=cleaned,
+            response=response_text,
+            tool_calls=extract_tool_calls(new_messages),
+            latency_ms=latency_ms,
+            input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
+            output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
+        )
+
+        if self.speak_replies:
+            self.on_status("Speaking reply...")
+            self.tts.speak(response_text)
+
+        return VoiceTurnResult(
+            transcript=cleaned,
+            response=response_text,
+            trace_id=trace_id,
+            latency_ms=latency_ms,
+            route_target=route_target,
+            model_name=str(model_name),
+        )
+
+    def _capture_and_transcribe(self, *, wait_for_speech_s: float | None = 8.0) -> str:
+        pcm = self.recorder.record_utterance(
+            silence_threshold=self.config.voice.silence_threshold,
+            silence_duration_s=self.config.voice.silence_duration_seconds,
+            max_record_s=self.config.voice.max_record_seconds,
+            wait_for_speech_s=wait_for_speech_s,
+        )
+        if not pcm:
+            return ""
+        return self.stt.transcribe_pcm16(pcm, sample_rate=self.config.voice.sample_rate)
+
+    async def listen_once(self, *, require_wake_word: bool = False) -> VoiceTurnResult | None:
+        """Capture one voice utterance (optionally gated by the wake phrase) and respond."""
+        if require_wake_word:
+            self.on_status(
+                f"Listening for wake phrase ('{self.config.voice.wake_word.replace('_', ' ')}')..."
+            )
+            heard = self._capture_and_transcribe(wait_for_speech_s=None)
+            if not heard:
+                return None
+
+            triggered, command = extract_wake_command(
+                heard, wake_word=self.config.voice.wake_word
+            )
+            if not triggered:
+                self.on_status(f"Ignored ambient speech: {heard}")
+                return None
+
+            self.player.play_chime(freq_hz=740.0)
+            if not command:
+                self.on_status("Wake word detected! Listening for your command...")
+                command = self._capture_and_transcribe(wait_for_speech_s=8.0)
+                if not command:
+                    self.on_status("No command heard after wake word.")
+                    return None
+            return await self.process_text_turn(command)
+
+        self.on_status("Listening... speak now.")
+        self.player.play_chime(freq_hz=660.0)
+        heard = self._capture_and_transcribe(wait_for_speech_s=10.0)
+        if not heard:
+            self.on_status("No speech detected.")
+            return None
+        return await self.process_text_turn(heard)

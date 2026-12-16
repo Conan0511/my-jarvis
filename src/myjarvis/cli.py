@@ -30,6 +30,9 @@ from myjarvis.scheduler.digest import BriefingStore, generate_morning_digest
 from myjarvis.server.app import create_app
 from myjarvis.skills.catalog import SkillCatalog
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
+from myjarvis.voice.audio import detect_audio_backends
+from myjarvis.voice.loop import VoiceAssistantLoop
+from myjarvis.voice.tts import LocalTTS, download_piper_voice
 
 app = typer.Typer(
     name="jarvis",
@@ -687,6 +690,18 @@ def doctor(
         "[green]Enabled[/green]" if mcp_manager.enabled_servers() else "[dim]None enabled[/dim]",
         f"{len(mcp_manager.enabled_servers())} enabled / {len(mcp_manager.all_servers())} configured",
     )
+    backends = detect_audio_backends()
+    tts_backend = LocalTTS(
+        piper_voice=cfg.voice.piper_voice,
+        voices_dir=cfg.voice.resolved_voices_dir(),
+    ).active_backend
+    voice_ok = bool(backends.recorder and backends.player)
+    table.add_row(
+        "Voice Stack",
+        "[green]Ready[/green]" if voice_ok else "[yellow]Partial[/yellow]",
+        f"mic={backends.recorder or 'none'}, spk={backends.player or 'none'}, "
+        f"stt={cfg.voice.whisper_model}, tts={tts_backend}",
+    )
     table.add_row(
         "Local Endpoint",
         "[green]Reachable[/green]" if status.reachable else "[red]Unreachable[/red]",
@@ -723,6 +738,7 @@ def doctor(
 def digest(
     fresh: bool = typer.Option(False, "--fresh", "-f", help="Generate a brand-new briefing now."),
     focus: str | None = typer.Option(None, "--focus", help="Optional extra focus topic for today."),
+    speak: bool = typer.Option(False, "--speak", help="Read the briefing aloud using local TTS."),
     list_all: bool = typer.Option(False, "--list", "-l", help="List previously saved briefings."),
     config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
 ) -> None:
@@ -763,6 +779,13 @@ def digest(
             border_style="green",
         )
     )
+    if speak:
+        tts = LocalTTS(
+            piper_voice=cfg.voice.piper_voice,
+            voices_dir=cfg.voice.resolved_voices_dir(),
+        )
+        console.print(f"[dim]Speaking briefing via {tts.active_backend}...[/dim]")
+        tts.speak(briefing.content)
 
 
 @app.command()
@@ -982,6 +1005,123 @@ def optimize(
             border_style="cyan",
         )
     )
+
+
+@app.command()
+def voice(
+    mode: str = typer.Option(
+        "wake",
+        "--mode",
+        "-M",
+        help="Voice mode: 'wake' (Hey Jarvis hands-free), 'ptt' (press Enter), or 'once'.",
+    ),
+    session: str = typer.Option("voice", "--session", "-s", help="Persistent session ID."),
+    skill: str | None = typer.Option(None, "--skill", help="Optional pinned Markdown skill."),
+    cloud: bool = typer.Option(False, "--cloud", help="Force cloud fallback model."),
+    local: bool = typer.Option(False, "--local", help="Force local-only model."),
+    model: str | None = typer.Option(None, "--model", "-m", help="Override LLM model name."),
+    no_speak: bool = typer.Option(False, "--no-speak", help="Print replies without TTS audio."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Start local voice-activated mode ('Hey Jarvis' wake word, push-to-talk, or single turn)."""
+    if mode not in {"wake", "ptt", "once"}:
+        console.print("[red]Invalid --mode.[/red] Choose 'wake', 'ptt', or 'once'.")
+        raise typer.Exit(code=1)
+
+    cfg = load_config(config_path)
+    db = _open_db(cfg)
+    backends = detect_audio_backends()
+    tts = LocalTTS(
+        piper_voice=cfg.voice.piper_voice,
+        voices_dir=cfg.voice.resolved_voices_dir(),
+    )
+
+    loop = VoiceAssistantLoop(
+        cfg,
+        db,
+        session_id=session,
+        pinned_skill=skill,
+        force_cloud=cloud,
+        force_local=local,
+        model_override=model,
+        speak_replies=not no_speak and cfg.voice.speak_replies,
+        tts=tts,
+        on_status=lambda msg: console.print(f"[dim]{msg}[/dim]"),
+    )
+
+    console.print(
+        Panel(
+            f"Mode: [bold cyan]{mode}[/bold cyan] • Wake phrase: [bold]{cfg.voice.wake_word.replace('_', ' ')}[/bold]\n"
+            f"Mic: {backends.recorder or 'none'} • Speaker: {backends.player or 'none'}\n"
+            f"STT: faster-whisper ({cfg.voice.whisper_model}/{cfg.voice.whisper_compute_type}) • "
+            f"TTS: {tts.active_backend}\n"
+            "Press [bold]Ctrl+C[/bold] at any time to stop.",
+            title="MyJarvis Voice Mode",
+            border_style="cyan",
+        )
+    )
+
+    try:
+        if mode == "once":
+            turn = asyncio.run(loop.listen_once(require_wake_word=False))
+            if turn:
+                console.print(f"\n[bold cyan]you>[/bold cyan] {turn.transcript}")
+                console.print(f"[bold green]{cfg.agent.name.lower()}>[/bold green] {turn.response}")
+                console.print(f"[dim]trace #{turn.trace_id} • {turn.latency_ms}ms[/dim]")
+            return
+
+        while True:
+            if mode == "ptt":
+                cmd = console.input("\n[dim]Press Enter to talk (or type 'q' to quit)...[/dim] ")
+                if cmd.strip().lower() in {"q", "quit", "exit"}:
+                    break
+                turn = asyncio.run(loop.listen_once(require_wake_word=False))
+            else:
+                turn = asyncio.run(loop.listen_once(require_wake_word=True))
+
+            if turn is not None:
+                console.print(f"\n[bold cyan]you>[/bold cyan] {turn.transcript}")
+                console.print(f"[bold green]{cfg.agent.name.lower()}>[/bold green] {turn.response}")
+                console.print(
+                    f"[dim]trace #{turn.trace_id} • {turn.route_target}/{turn.model_name} • {turn.latency_ms}ms[/dim]"
+                )
+    except KeyboardInterrupt:
+        console.print("\n[dim]Voice mode stopped.[/dim]")
+
+
+@app.command()
+def speak(
+    text: str = typer.Argument(..., help="Text to speak aloud via local TTS."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Speak text aloud using your configured local TTS engine (Piper or OS fallback)."""
+    cfg = load_config(config_path)
+    tts = LocalTTS(
+        piper_voice=cfg.voice.piper_voice,
+        voices_dir=cfg.voice.resolved_voices_dir(),
+    )
+    console.print(f"[dim]Speaking via {tts.active_backend}...[/dim]")
+    tts.speak(text)
+
+
+@app.command("voice-setup")
+def voice_setup(
+    voice_name: str | None = typer.Option(
+        None, "--voice", help="Piper voice model name (e.g. en_US-lessac-medium)."
+    ),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Download a local neural Piper TTS voice (.onnx + .json) for offline speech."""
+    cfg = load_config(config_path)
+    chosen = voice_name or cfg.voice.piper_voice
+    dest_dir = cfg.voice.resolved_voices_dir()
+    console.print(f"[dim]Downloading Piper voice '{chosen}' to {dest_dir}...[/dim]")
+    try:
+        path = asyncio.run(download_piper_voice(chosen, dest_dir))
+    except Exception as exc:
+        console.print(f"[red]Download failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]Downloaded Piper voice:[/green] {path}")
 
 
 @app.command("show-config")

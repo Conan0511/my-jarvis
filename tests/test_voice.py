@@ -1,0 +1,186 @@
+"""Deterministic unit & integration tests for the Phase 6 offline voice pipeline."""
+
+from __future__ import annotations
+
+import array
+import io
+import wave
+from pathlib import Path
+
+from pydantic_ai.models.test import TestModel
+
+from myjarvis.core.config import JarvisConfig
+from myjarvis.memory.db import Database
+from myjarvis.memory.store import SessionStore
+from myjarvis.traces.logger import TraceLogger
+from myjarvis.voice.audio import (
+    capture_utterance_from_frames,
+    pcm16_rms,
+    pcm16_to_wav_bytes,
+    synthesize_chime_wav,
+)
+from myjarvis.voice.loop import VoiceAssistantLoop
+from myjarvis.voice.tts import clean_text_for_speech
+from myjarvis.voice.wakeword import extract_wake_command
+
+
+def _make_pcm_frame(amplitude: int, samples: int = 1600) -> bytes:
+    buf = array.array("h", [amplitude if i % 2 == 0 else -amplitude for i in range(samples)])
+    return buf.tobytes()
+
+
+def test_pcm_rms_wav_and_chime() -> None:
+    quiet = _make_pcm_frame(0)
+    loud = _make_pcm_frame(16384)
+    assert pcm16_rms(quiet) == 0.0
+    assert 0.45 < pcm16_rms(loud) < 0.55
+
+    wav_bytes = pcm16_to_wav_bytes(loud, sample_rate=16000)
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getframerate() == 16000
+        assert wf.getnframes() == 1600
+
+    chime = synthesize_chime_wav()
+    assert len(chime) > 100
+
+
+def test_vad_captures_speech_with_preroll_and_stops_on_silence() -> None:
+    quiet = _make_pcm_frame(50)
+    speech = _make_pcm_frame(6000)
+
+    # 3 quiet frames -> 4 speech frames -> 5 quiet frames (should stop after 3 silent frames)
+    stream = [quiet] * 3 + [speech] * 4 + [quiet] * 5
+    captured = capture_utterance_from_frames(
+        stream,
+        frame_ms=100,
+        silence_threshold=0.05,
+        silence_duration_s=0.3,
+        max_record_s=5.0,
+        wait_for_speech_s=2.0,
+        pre_roll_ms=200,
+    )
+    frame_len = len(quiet)
+    # Expect: 2 pre-roll + 4 speech + 3 trailing silence = 9 frames (first quiet & last 2 quiet excluded)
+    assert len(captured) == 9 * frame_len
+
+    # Pure silence times out cleanly
+    empty = capture_utterance_from_frames(
+        [quiet] * 20,
+        frame_ms=100,
+        silence_threshold=0.05,
+        wait_for_speech_s=0.5,
+    )
+    assert empty == b""
+
+
+def test_wake_word_extraction() -> None:
+    assert extract_wake_command("Hey Jarvis, what files are here?") == (
+        True,
+        "what files are here?",
+    )
+    assert extract_wake_command("Hey Jarvis.") == (True, "")
+    assert extract_wake_command("Okay Jarvis! Summarize my notes") == (
+        True,
+        "Summarize my notes",
+    )
+    assert extract_wake_command("Just chatting with a friend") == (False, "")
+    assert extract_wake_command("Computer, run diagnostics", wake_word="computer") == (
+        True,
+        "run diagnostics",
+    )
+
+
+def test_clean_text_for_speech_strips_markdown() -> None:
+    md = "## Summary\nCheck [the docs](https://example.com) and run:\n```python\nprint(1)\n```\n- **Done**"
+    spoken = clean_text_for_speech(md)
+    assert "Summary" in spoken
+    assert "the docs" in spoken
+    assert "https://example.com" not in spoken
+    assert "code block" in spoken
+    assert "**" not in spoken
+
+
+class _FakeRecorder:
+    def __init__(self, utterances: list[bytes]) -> None:
+        self._iter = iter(utterances)
+
+    def record_utterance(self, **_kwargs) -> bytes:
+        return next(self._iter, b"")
+
+
+class _FakePlayer:
+    def __init__(self) -> None:
+        self.chimes: list[float] = []
+
+    def play_chime(self, *, freq_hz: float = 660.0) -> None:
+        self.chimes.append(freq_hz)
+
+
+class _FakeSTT:
+    def __init__(self, transcripts: list[str]) -> None:
+        self._iter = iter(transcripts)
+
+    def transcribe_pcm16(self, pcm_bytes: bytes, *, sample_rate: int = 16000) -> str:
+        del pcm_bytes, sample_rate
+        return next(self._iter, "")
+
+
+class _FakeTTS:
+    def __init__(self) -> None:
+        self.spoken: list[str] = []
+
+    def speak(self, text: str) -> None:
+        self.spoken.append(text)
+
+
+async def test_voice_loop_wake_word_single_breath_and_two_step(tmp_path: Path) -> None:
+    db = Database(tmp_path / "jarvis.db")
+    cfg = JarvisConfig()
+    cfg.tools.allowed_paths = [str(tmp_path)]
+    cfg.tools.allow_web_fetch = False
+
+    fake_audio = _make_pcm_frame(5000)
+
+    # 1. Single-breath wake command: "Hey Jarvis, say hello"
+    tts1 = _FakeTTS()
+    player1 = _FakePlayer()
+    loop1 = VoiceAssistantLoop(
+        cfg,
+        db,
+        session_id="voice-test",
+        injected_model=TestModel(call_tools=[], custom_output_text="Hello Conan!"),
+        recorder=_FakeRecorder([fake_audio]),  # type: ignore[arg-type]
+        player=player1,  # type: ignore[arg-type]
+        stt=_FakeSTT(["Hey Jarvis, say hello"]),
+        tts=tts1,
+    )
+    turn1 = await loop1.listen_once(require_wake_word=True)
+    assert turn1 is not None
+    assert turn1.transcript == "say hello"
+    assert turn1.response == "Hello Conan!"
+    assert tts1.spoken == ["Hello Conan!"]
+    assert len(player1.chimes) == 1
+
+    # 2. Two-step wake phrase ("Hey Jarvis") then follow-up command ("What is 2+2?")
+    tts2 = _FakeTTS()
+    loop2 = VoiceAssistantLoop(
+        cfg,
+        db,
+        session_id="voice-test",
+        injected_model=TestModel(call_tools=[], custom_output_text="It is 4."),
+        recorder=_FakeRecorder([fake_audio, fake_audio]),  # type: ignore[arg-type]
+        player=_FakePlayer(),  # type: ignore[arg-type]
+        stt=_FakeSTT(["Hey Jarvis.", "What is 2+2?"]),
+        tts=tts2,
+    )
+    turn2 = await loop2.listen_once(require_wake_word=True)
+    assert turn2 is not None
+    assert turn2.transcript == "What is 2+2?"
+    assert turn2.response == "It is 4."
+    assert tts2.spoken == ["It is 4."]
+
+    # Verify session persistence & traces recorded across both voice turns
+    saved_msgs = SessionStore(db).load_messages("voice-test")
+    assert len(saved_msgs) >= 4
+    assert TraceLogger(db).stats().total_runs == 2

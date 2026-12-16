@@ -77,3 +77,19 @@ cloud_input_cost_per_1m = 0.15
 cloud_output_cost_per_1m = 0.60
 # File where `jarvis optimize --target system --apply` stores learned system instructions
 learned_instructions_path = "~/.myjarvis/learned_instructions.md"
+
+[voice]
+# Built-in openWakeWord model ("hey_jarvis", "alexa", "hey_mycroft")
+wake_word = "hey_jarvis"
+wake_threshold = 0.5
+# CPU-friendly offline Whisper STT model ("tiny.en", "base.en", "small.en")
+whisper_model = "tiny.en"
+whisper_compute_type = "int8"
+# Local Piper neural voice (falls back to OS spd-say/espeak-ng if not downloaded yet)
+piper_voice = "en_US-lessac-medium"
+voices_dir = "~/.myjarvis/voices"
+sample_rate = 16000
+silence_threshold = 0.015
+silence_duration_seconds = 1.4
+max_record_seconds = 20.0
+speak_replies = true
