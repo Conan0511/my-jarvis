@@ -71,6 +71,18 @@ def pcm16_rms(frame: bytes) -> float:
     return min(1.0, math.sqrt(mean_sq) / 32768.0)
 
 
+def pcm16_peak(frame: bytes) -> float:
+    """Compute normalized peak amplitude in [0.0, 1.0] for signed 16-bit little-endian PCM."""
+    if len(frame) < 2:
+        return 0.0
+    usable = frame[: len(frame) - (len(frame) % 2)]
+    samples = array.array("h")
+    samples.frombytes(usable)
+    if not samples:
+        return 0.0
+    return min(1.0, max(abs(s) for s in samples) / 32768.0)
+
+
 def pcm16_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 16000) -> bytes:
     """Wrap raw 16-bit mono PCM bytes in a WAV container."""
     buf = io.BytesIO()
@@ -263,10 +275,20 @@ class AudioRecorder:
         assert proc.stdout is not None
         try:
             while True:
-                chunk = proc.stdout.read(self.bytes_per_frame)
-                if not chunk or len(chunk) < self.bytes_per_frame:
+                buf = bytearray()
+                while len(buf) < self.bytes_per_frame:
+                    chunk = proc.stdout.read(self.bytes_per_frame - len(buf))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if len(buf) < self.bytes_per_frame:
+                    if buf:
+                        # Ensure even byte count for int16 alignment
+                        even = len(buf) - (len(buf) % 2)
+                        if even > 0:
+                            yield bytes(buf[:even])
                     break
-                yield chunk
+                yield bytes(buf)
         finally:
             proc.terminate()
             try:
@@ -278,8 +300,11 @@ class AudioRecorder:
         if self.backend == "sounddevice":
             yield from self._stream_frames_sounddevice()
         elif self.backend == "pw-record":
+            # IMPORTANT: `--raw` is required! Without it, pw-record writes Sun .au
+            # container format with big-endian samples to stdout (`-`), corrupting PCM16.
             cmd = [
                 "pw-record",
+                "--raw",
                 "--format",
                 "s16",
                 "--rate",

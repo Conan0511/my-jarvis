@@ -80,6 +80,7 @@ class VoiceAssistantLoop:
         self.stt: SpeechToText = stt or LocalWhisperSTT(
             model_name=config.voice.whisper_model,
             compute_type=config.voice.whisper_compute_type,
+            language=config.voice.whisper_language or None,
         )
         self.tts: TextToSpeech = tts or LocalTTS(
             piper_voice=config.voice.piper_voice,

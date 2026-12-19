@@ -17,15 +17,18 @@ from myjarvis.memory.store import SessionStore
 from myjarvis.server.app import create_app
 from myjarvis.traces.logger import TraceLogger
 from myjarvis.voice.audio import (
+    AudioRecorder,
     capture_until_event,
     capture_utterance_from_frames,
     decode_audio_to_pcm16,
+    pcm16_peak,
     pcm16_rms,
     pcm16_to_wav_bytes,
     synthesize_chime_wav,
 )
 from myjarvis.voice.hold import parse_kitty_key_event, resolve_hold_key
 from myjarvis.voice.loop import VoiceAssistantLoop
+from myjarvis.voice.stt import normalize_pcm16_to_float32
 from myjarvis.voice.tts import clean_text_for_speech
 from myjarvis.voice.wakeword import extract_wake_command
 
@@ -127,8 +130,10 @@ class _FakeSTT:
     def __init__(self, transcripts: list[str]) -> None:
         self._iter = iter(transcripts)
 
-    def transcribe_pcm16(self, pcm_bytes: bytes, *, sample_rate: int = 16000) -> str:
-        del pcm_bytes, sample_rate
+    def transcribe_pcm16(
+        self, pcm_bytes: bytes, *, sample_rate: int = 16000, use_vad: bool = False
+    ) -> str:
+        del pcm_bytes, sample_rate, use_vad
         return next(self._iter, "")
 
 
@@ -245,4 +250,32 @@ def test_fastapi_hold_to_talk_voice_turn_endpoint(tmp_path: Path) -> None:
         assert body["transcript"] == "Check walkie talkie mode"
         assert body["response"] == "Roger that, walkie-talkie works."
         assert body["trace_id"] >= 1
+
+
+def test_audio_normalization_and_pw_record_raw_regression(monkeypatch) -> None:
+    # Quiet laptop mic signal (~0.04 peak) should be boosted smoothly toward target_peak
+    quiet_speech = _make_pcm_frame(1300)
+    assert 0.03 < pcm16_peak(quiet_speech) < 0.05
+    norm = normalize_pcm16_to_float32(quiet_speech, target_peak=0.75)
+    assert norm is not None
+    assert 0.45 < float(max(abs(norm))) <= 0.76
+
+    # Near-silent audio returns None so Whisper doesn't hallucinate on silence
+    near_silence = _make_pcm_frame(50)
+    assert normalize_pcm16_to_float32(near_silence) is None
+
+    # Regression check: pw-record MUST include `--raw` so stdout isn't big-endian Sun .au
+    captured_cmd: list[str] = []
+    rec = AudioRecorder(sample_rate=16000)
+    rec.backend = "pw-record"
+    monkeypatch.setattr(
+        rec,
+        "_stream_frames_subprocess",
+        lambda cmd: (captured_cmd.extend(cmd) or iter([])),
+    )
+    list(rec.iter_frames())
+    assert "--raw" in captured_cmd
+    assert "--format" in captured_cmd
+    assert "s16" in captured_cmd
+
 

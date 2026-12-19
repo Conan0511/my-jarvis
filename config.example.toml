@@ -92,9 +92,10 @@ hold_key = "space"
 # Built-in wake phrase for `--mode wake` ("hey_jarvis")
 wake_word = "hey_jarvis"
 wake_threshold = 0.5
-# CPU-friendly offline Whisper STT model ("tiny.en", "base.en", "small.en")
-whisper_model = "tiny.en"
+# CPU-friendly offline Whisper STT model ("base.en" recommended; "tiny.en" faster, "small.en" most accurate)
+whisper_model = "base.en"
 whisper_compute_type = "int8"
+whisper_language = "en"
 # Local Piper neural voice (falls back to OS spd-say/espeak-ng if not downloaded yet)
 piper_voice = "en_US-lessac-medium"
 voices_dir = "~/.myjarvis/voices"

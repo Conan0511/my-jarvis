@@ -133,6 +133,7 @@ def create_app(
     shared_stt: SpeechToText = stt_override or LocalWhisperSTT(
         model_name=config.voice.whisper_model,
         compute_type=config.voice.whisper_compute_type,
+        language=config.voice.whisper_language or None,
     )
 
     @asynccontextmanager

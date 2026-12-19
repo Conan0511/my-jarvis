@@ -36,8 +36,16 @@ from myjarvis.scheduler.digest import BriefingStore, generate_morning_digest
 from myjarvis.server.app import create_app
 from myjarvis.skills.catalog import SkillCatalog
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
-from myjarvis.voice.audio import detect_audio_backends
+from myjarvis.voice.audio import (
+    AudioPlayer,
+    AudioRecorder,
+    detect_audio_backends,
+    pcm16_peak,
+    pcm16_rms,
+    pcm16_to_wav_bytes,
+)
 from myjarvis.voice.loop import VoiceAssistantLoop
+from myjarvis.voice.stt import LocalWhisperSTT
 from myjarvis.voice.tts import LocalTTS, download_piper_voice
 
 app = typer.Typer(
@@ -1168,6 +1176,65 @@ def voice_setup(
         console.print(f"[red]Download failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc
     console.print(f"[green]Downloaded Piper voice:[/green] {path}")
+
+
+@app.command("voice-test")
+def voice_test(
+    seconds: float = typer.Option(3.0, "--seconds", "-d", help="Duration to record (seconds)."),
+    playback: bool = typer.Option(False, "--playback", help="Play back what the mic recorded."),
+    save: Path | None = typer.Option(None, "--save", help="Optional path to save recorded WAV."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Record a short clip to check mic levels, audio cleanliness, and Whisper transcription."""
+    cfg = load_config(config_path)
+    recorder = AudioRecorder(sample_rate=cfg.voice.sample_rate)
+    player = AudioPlayer()
+    stt = LocalWhisperSTT(
+        model_name=cfg.voice.whisper_model,
+        compute_type=cfg.voice.whisper_compute_type,
+        language=cfg.voice.whisper_language or None,
+    )
+
+    console.print(
+        f"[cyan]Recording for {seconds:.1f}s via {recorder.backend}... Speak clearly now![/cyan]"
+    )
+    stop_event = threading.Event()
+    timer = threading.Timer(seconds, stop_event.set)
+    timer.start()
+    try:
+        pcm = recorder.record_until_stop(stop_event, max_record_s=seconds + 0.5)
+    finally:
+        timer.cancel()
+
+    duration = len(pcm) / (cfg.voice.sample_rate * 2)
+    rms = pcm16_rms(pcm)
+    peak = pcm16_peak(pcm)
+    console.print(
+        f"[dim]Captured {duration:.2f}s ({len(pcm)} bytes) • RMS={rms:.4f} • Peak={peak:.4f}[/dim]"
+    )
+    if peak < 0.02:
+        console.print(
+            "[yellow]Mic input looks very quiet.[/yellow] Try raising your mic volume (e.g. `wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.85`)."
+        )
+
+    if save is not None:
+        wav_bytes = pcm16_to_wav_bytes(pcm, sample_rate=cfg.voice.sample_rate)
+        save.write_bytes(wav_bytes)
+        console.print(f"[green]Saved recording to[/green] {save}")
+
+    if playback and pcm:
+        console.print("[dim]Playing back recorded audio...[/dim]")
+        player.play_wav(pcm16_to_wav_bytes(pcm, sample_rate=cfg.voice.sample_rate))
+
+    console.print(f"[dim]Transcribing with faster-whisper ({cfg.voice.whisper_model})...[/dim]")
+    text = stt.transcribe_pcm16(pcm, sample_rate=cfg.voice.sample_rate)
+    console.print(
+        Panel(
+            text or "(no speech detected)",
+            title=f"Transcription ({cfg.voice.whisper_model})",
+            border_style="green" if text else "yellow",
+        )
+    )
 
 
 @app.command("show-config")

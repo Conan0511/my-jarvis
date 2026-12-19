@@ -132,8 +132,9 @@ class VoiceConfig(BaseModel):
     hold_key: str = "space"
     wake_word: str = "hey_jarvis"
     wake_threshold: float = Field(default=0.5, ge=0.05, le=0.99)
-    whisper_model: str = "tiny.en"
+    whisper_model: str = "base.en"
     whisper_compute_type: str = "int8"
+    whisper_language: str = "en"
     piper_voice: str = "en_US-lessac-medium"
     voices_dir: str = "~/.myjarvis/voices"
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
