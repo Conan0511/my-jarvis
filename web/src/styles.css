@@ -188,6 +188,25 @@ button.danger {
   cursor: pointer;
 }
 
+button.hold-talk {
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  white-space: nowrap;
+}
+
+button.hold-talk.recording {
+  background: rgba(248, 113, 113, 0.25);
+  border-color: var(--red);
+  color: #fecaca;
+}
+
 .chat-messages {
   flex: 1;
   overflow-y: auto;

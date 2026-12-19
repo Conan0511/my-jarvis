@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,11 +25,12 @@ from myjarvis.memory.store import SessionStore
 from myjarvis.skills.catalog import SkillCatalog
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 from myjarvis.voice.audio import AudioPlayer, AudioRecorder
+from myjarvis.voice.hold import wait_for_hold_and_release
 from myjarvis.voice.stt import LocalWhisperSTT, SpeechToText
 from myjarvis.voice.tts import LocalTTS, TextToSpeech
 from myjarvis.voice.wakeword import extract_wake_command
 
-VoiceMode = Literal["wake", "ptt", "once"]
+VoiceMode = Literal["hold", "wake", "ptt", "once"]
 
 
 @dataclass(slots=True)
@@ -204,6 +206,61 @@ class VoiceAssistantLoop:
         if not pcm:
             return ""
         return self.stt.transcribe_pcm16(pcm, sample_rate=self.config.voice.sample_rate)
+
+    async def process_pcm_turn(self, pcm_bytes: bytes) -> VoiceTurnResult | None:
+        """Transcribe raw 16kHz mono PCM16 bytes and run one assistant turn."""
+        if not pcm_bytes:
+            self.on_status("No audio captured.")
+            return None
+        self.on_status("Transcribing...")
+        transcript = self.stt.transcribe_pcm16(
+            pcm_bytes, sample_rate=self.config.voice.sample_rate
+        )
+        if not transcript:
+            self.on_status("Could not hear clear speech — try holding the key a bit longer.")
+            return None
+        return await self.process_text_turn(transcript)
+
+    async def listen_hold_once(self, *, key: str | None = None) -> tuple[bool, VoiceTurnResult | None]:
+        """
+        Walkie-talkie hold-to-talk turn:
+        Hold `key` to record immediately, release `key` to stop with zero trailing silence delay.
+
+        Returns `(keep_running, turn_result)`. `keep_running=False` when user quits (`q` / Ctrl+C).
+        """
+        hold_key = key or self.config.voice.hold_key
+        captured: list[bytes] = []
+        rec_thread: list[threading.Thread] = []
+
+        def _on_press() -> threading.Event:
+            stop_event = threading.Event()
+            self.player.play_chime(freq_hz=740.0)
+            self.on_status(f"Recording (keep holding [{hold_key.upper()}], release when done)...")
+
+            def _worker() -> None:
+                pcm = self.recorder.record_until_stop(
+                    stop_event,
+                    max_record_s=self.config.voice.max_record_seconds,
+                )
+                captured.append(pcm)
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            rec_thread.append(t)
+            return stop_event
+
+        self.on_status(f"Hold [{hold_key.upper()}] to speak, release to send (press 'q' to quit)...")
+        completed = wait_for_hold_and_release(key=hold_key, on_press=_on_press)
+        if rec_thread:
+            rec_thread[0].join(timeout=3.0)
+
+        if not completed:
+            return False, None
+
+        self.player.play_chime(freq_hz=520.0)
+        pcm_bytes = captured[0] if captured else b""
+        turn = await self.process_pcm_turn(pcm_bytes)
+        return True, turn
 
     async def listen_once(self, *, require_wake_word: bool = False) -> VoiceTurnResult | None:
         """Capture one voice utterance (optionally gated by the wake phrase) and respond."""

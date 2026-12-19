@@ -1039,10 +1039,16 @@ def optimize(
 @app.command()
 def voice(
     mode: str = typer.Option(
-        "wake",
+        "hold",
         "--mode",
         "-M",
-        help="Voice mode: 'wake' (Hey Jarvis hands-free), 'ptt' (press Enter), or 'once'.",
+        help="Voice mode: 'hold' (long-press key & release), 'ptt' (Enter + VAD), 'wake' (Hey Jarvis), or 'once'.",
+    ),
+    key: str | None = typer.Option(
+        None,
+        "--key",
+        "-k",
+        help="Hold-to-talk key for --mode hold (default from config.toml: 'space', or 'v', 't').",
     ),
     session: str = typer.Option("voice", "--session", "-s", help="Persistent session ID."),
     skill: str | None = typer.Option(None, "--skill", help="Optional pinned Markdown skill."),
@@ -1052,12 +1058,13 @@ def voice(
     no_speak: bool = typer.Option(False, "--no-speak", help="Print replies without TTS audio."),
     config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
 ) -> None:
-    """Start local voice-activated mode ('Hey Jarvis' wake word, push-to-talk, or single turn)."""
-    if mode not in {"wake", "ptt", "once"}:
-        console.print("[red]Invalid --mode.[/red] Choose 'wake', 'ptt', or 'once'.")
+    """Start local voice mode (default: hold key to talk, release to process immediately)."""
+    if mode not in {"hold", "wake", "ptt", "once"}:
+        console.print("[red]Invalid --mode.[/red] Choose 'hold', 'ptt', 'wake', or 'once'.")
         raise typer.Exit(code=1)
 
     cfg = load_config(config_path)
+    hold_key = key or cfg.voice.hold_key
     db = _open_db(cfg)
     backends = detect_audio_backends()
     tts = LocalTTS(
@@ -1078,13 +1085,17 @@ def voice(
         on_status=lambda msg: console.print(f"[dim]{msg}[/dim]"),
     )
 
+    trigger_hint = (
+        f"Hold [bold]{hold_key.upper()}[/bold] while speaking, release when done • [bold]q[/bold] or Ctrl+C to stop"
+        if mode == "hold"
+        else f"Wake phrase: [bold]{cfg.voice.wake_word.replace('_', ' ')}[/bold] • Press [bold]Ctrl+C[/bold] to stop"
+    )
     console.print(
         Panel(
-            f"Mode: [bold cyan]{mode}[/bold cyan] • Wake phrase: [bold]{cfg.voice.wake_word.replace('_', ' ')}[/bold]\n"
+            f"Mode: [bold cyan]{mode}[/bold cyan] • {trigger_hint}\n"
             f"Mic: {backends.recorder or 'none'} • Speaker: {backends.player or 'none'}\n"
             f"STT: faster-whisper ({cfg.voice.whisper_model}/{cfg.voice.whisper_compute_type}) • "
-            f"TTS: {tts.active_backend}\n"
-            "Press [bold]Ctrl+C[/bold] at any time to stop.",
+            f"TTS: {tts.active_backend}",
             title="MyJarvis Voice Mode",
             border_style="cyan",
         )
@@ -1101,7 +1112,12 @@ def voice(
             return
 
         while True:
-            if mode == "ptt":
+            if mode == "hold":
+                keep_running, turn = asyncio.run(loop.listen_hold_once(key=hold_key))
+                if not keep_running:
+                    console.print("\n[dim]Voice mode stopped.[/dim]")
+                    break
+            elif mode == "ptt":
                 cmd = console.input("\n[dim]Press Enter to talk (or type 'q' to quit)...[/dim] ")
                 if cmd.strip().lower() in {"q", "quit", "exit"}:
                     break

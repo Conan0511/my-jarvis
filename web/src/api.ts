@@ -123,6 +123,16 @@ export interface OptimizationRunItem {
   created_at: string;
 }
 
+export interface VoiceTurnResponse {
+  transcript: string;
+  response: string;
+  trace_id: number;
+  latency_ms: number;
+  route_target: string;
+  model_name: string;
+  audio_wav_b64: string | null;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     headers: { "Content-Type": "application/json" },
@@ -181,6 +191,22 @@ export const api = {
       body: JSON.stringify({ max_samples, skill: skill || null, route: "local" }),
     }),
   optimizations: () => jsonFetch<OptimizationRunItem[]>("/api/evals/optimizations"),
+  voiceTurn: async (
+    blob: Blob,
+    opts: { session_id: string; skill: string | null; route: "auto" | "local" | "cloud"; speak: boolean }
+  ): Promise<VoiceTurnResponse> => {
+    const form = new FormData();
+    form.append("audio", blob, "recording.webm");
+    form.append("session_id", opts.session_id);
+    if (opts.skill) form.append("skill", opts.skill);
+    form.append("route", opts.route);
+    form.append("speak", String(opts.speak));
+    const resp = await fetch("/api/voice/turn", { method: "POST", body: form });
+    if (!resp.ok) {
+      throw new Error((await resp.text()) || `HTTP ${resp.status}`);
+    }
+    return (await resp.json()) as VoiceTurnResponse;
+  },
 };
 
 export interface StreamCallbacks {

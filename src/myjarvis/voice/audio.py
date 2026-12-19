@@ -8,6 +8,7 @@ import math
 import shutil
 import subprocess
 import tempfile
+import threading
 import wave
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -79,6 +80,81 @@ def pcm16_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = 16000) -> bytes:
         wf.setframerate(sample_rate)
         wf.writeframes(pcm_bytes)
     return buf.getvalue()
+
+
+def decode_audio_to_pcm16(audio_bytes: bytes, *, target_sample_rate: int = 16000) -> bytes:
+    """
+    Decode uploaded WAV/WebM/OGG/MP3 audio bytes into 16kHz mono signed 16-bit PCM.
+
+    Fast-paths native 16kHz mono 16-bit WAV without spawning ffmpeg; uses ffmpeg for
+    browser MediaRecorder formats (WebM/Opus, OGG, MP4, etc.) or resampling.
+    """
+    if not audio_bytes:
+        return b""
+
+    if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+                if (
+                    wf.getnchannels() == 1
+                    and wf.getsampwidth() == 2
+                    and wf.getframerate() == target_sample_rate
+                ):
+                    return wf.readframes(wf.getnframes())
+        except wave.Error:
+            pass
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError(
+            "ffmpeg is required to decode non-16kHz-WAV audio recordings."
+        )
+
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-ac",
+            "1",
+            "-ar",
+            str(target_sample_rate),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ],
+        input=audio_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg audio decode failed: {err}")
+    return proc.stdout
+
+
+def capture_until_event(
+    frames: Iterable[bytes],
+    stop_event: threading.Event,
+    *,
+    frame_ms: int = 100,
+    max_record_s: float = 30.0,
+) -> bytes:
+    """Capture PCM frames immediately until `stop_event` is set or `max_record_s` elapses."""
+    max_frames = max(1, int(round((max_record_s * 1000.0) / frame_ms)))
+    recorded: list[bytes] = []
+    for frame in frames:
+        if not frame:
+            break
+        recorded.append(frame)
+        if stop_event.is_set() or len(recorded) >= max_frames:
+            break
+    return b"".join(recorded)
 
 
 def synthesize_chime_wav(*, freq_hz: float = 660.0, duration_s: float = 0.14, sample_rate: int = 16000) -> bytes:
@@ -249,6 +325,20 @@ class AudioRecorder:
             silence_duration_s=silence_duration_s,
             max_record_s=max_record_s,
             wait_for_speech_s=wait_for_speech_s,
+        )
+
+    def record_until_stop(
+        self,
+        stop_event: threading.Event,
+        *,
+        max_record_s: float = 30.0,
+    ) -> bytes:
+        """Record immediately until `stop_event` is set (walkie-talkie / hold-to-talk)."""
+        return capture_until_event(
+            self.iter_frames(),
+            stop_event,
+            frame_ms=self.frame_ms,
+            max_record_s=max_record_s,
         )
 
 

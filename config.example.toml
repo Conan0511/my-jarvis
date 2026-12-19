@@ -87,7 +87,9 @@ cloud_output_cost_per_1m = 0.60
 learned_instructions_path = "~/.myjarvis/learned_instructions.md"
 
 [voice]
-# Built-in openWakeWord model ("hey_jarvis", "alexa", "hey_mycroft")
+# Key to press and hold in `jarvis voice --mode hold` ("space", "v", "t", or any single key)
+hold_key = "space"
+# Built-in wake phrase for `--mode wake` ("hey_jarvis")
 wake_word = "hey_jarvis"
 wake_threshold = 0.5
 # CPU-friendly offline Whisper STT model ("tiny.en", "base.en", "small.en")

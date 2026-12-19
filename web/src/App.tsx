@@ -29,6 +29,12 @@ export function App() {
   const [route, setRoute] = useState<"auto" | "local" | "cloud">("auto");
   const [pinnedSkill, setPinnedSkill] = useState<string>("");
   const [streaming, setStreaming] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [speakVoice, setSpeakVoice] = useState(true);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const streamRef = useRef<MediaStream | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   // Skills & traces
@@ -87,6 +93,28 @@ export function App() {
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
+
+  useEffect(() => {
+    if (tab !== "chat") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "F4" && !e.repeat) {
+        e.preventDefault();
+        startHoldRecording();
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "F4") {
+        e.preventDefault();
+        stopHoldRecording();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [tab, recording, voiceBusy, streaming, sessionId, pinnedSkill, route, speakVoice]);
 
   useEffect(() => {
     if (tab === "memory") {
@@ -238,6 +266,79 @@ export function App() {
     }
   }
 
+  async function startHoldRecording() {
+    if (recording || voiceBusy || streaming) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      audioChunksRef.current = [];
+      const mr = new MediaRecorder(stream);
+      mr.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      mr.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+        const blob = new Blob(audioChunksRef.current, { type: mr.mimeType || "audio/webm" });
+        if (blob.size < 400) return;
+
+        setVoiceBusy(true);
+        try {
+          const res = await api.voiceTurn(blob, {
+            session_id: sessionId,
+            skill: pinnedSkill || null,
+            route,
+            speak: speakVoice,
+          });
+          setMessages((prev) => [
+            ...prev,
+            { role: "user", content: res.transcript },
+            {
+              role: "assistant",
+              content: res.response,
+              trace_id: res.trace_id,
+              meta: `voice • ${res.route_target} • ${res.model_name} • ${res.latency_ms}ms`,
+            },
+          ]);
+          refreshOverview();
+
+          if (speakVoice) {
+            if (res.audio_wav_b64) {
+              const audio = new Audio(`data:audio/wav;base64,${res.audio_wav_b64}`);
+              audio.play().catch(() => {});
+            } else if ("speechSynthesis" in window) {
+              window.speechSynthesis.cancel();
+              window.speechSynthesis.speak(new SpeechSynthesisUtterance(res.response));
+            }
+          }
+        } catch (err) {
+          setMessages((prev) => [
+            ...prev,
+            { role: "assistant", content: `Voice error: ${String(err)}` },
+          ]);
+        } finally {
+          setVoiceBusy(false);
+        }
+      };
+      recorderRef.current = mr;
+      mr.start();
+      setRecording(true);
+    } catch (err) {
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", content: `Microphone unavailable: ${String(err)}` },
+      ]);
+    }
+  }
+
+  function stopHoldRecording() {
+    if (!recording) return;
+    setRecording(false);
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    }
+  }
+
   return (
     <div className="layout">
       <aside className="sidebar">
@@ -379,8 +480,23 @@ export function App() {
             </div>
 
             <div className="composer">
+              <button
+                className={`hold-talk ${recording ? "recording" : ""}`}
+                disabled={streaming || voiceBusy}
+                onPointerDown={startHoldRecording}
+                onPointerUp={stopHoldRecording}
+                onPointerLeave={stopHoldRecording}
+                onPointerCancel={stopHoldRecording}
+                title="Press and hold (or hold F4) while speaking, release to send"
+              >
+                {recording
+                  ? "Recording... Release"
+                  : voiceBusy
+                    ? "Transcribing..."
+                    : "Hold to Talk (F4)"}
+              </button>
               <textarea
-                placeholder="Ask MyJarvis... (Enter to send, Shift+Enter for newline)"
+                placeholder="Ask MyJarvis... (or press & hold 'Hold to Talk')"
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={(e) => {
@@ -390,7 +506,18 @@ export function App() {
                   }
                 }}
               />
-              <button className="primary" disabled={streaming || !prompt.trim()} onClick={handleSend}>
+              <button
+                className="ghost"
+                onClick={() => setSpeakVoice((v) => !v)}
+                title="Toggle spoken voice replies"
+              >
+                {speakVoice ? "TTS: On" : "TTS: Off"}
+              </button>
+              <button
+                className="primary"
+                disabled={streaming || voiceBusy || !prompt.trim()}
+                onClick={handleSend}
+              >
                 {streaming ? "Thinking..." : "Send"}
               </button>
             </div>

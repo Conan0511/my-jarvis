@@ -29,10 +29,11 @@ A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**,
 - **Local Self-Optimization (`jarvis optimize`):** Improves your learned system guidelines (`~/.myjarvis/learned_instructions.md`) or any Markdown skill (`--skill <name>`) from your rated local traces (`--policy builtin` or `--policy dspy`).
 
 ### Phase 6 — Local Voice Activation (`jarvis voice`)
-- **Hands-Free Wake Phrase (`"Hey Jarvis"`):** Zero-CPU-at-idle Energy VAD + offline `faster-whisper` (`tiny.en`, `int8`), supporting single-breath commands like *"Hey Jarvis, what files are in this project?"*.
+- **Walkie-Talkie Hold-to-Talk (Default):** Press & hold **`Space`** in the terminal (`jarvis voice`)—or press & hold **`Hold to Talk` / `F4`** in the Web UI (`jarvis gui`)—and release when done to stop recording immediately with zero trailing silence delay and zero idle CPU overhead.
+- **Hands-Free Wake Phrase (`--mode wake`):** Optional `"Hey Jarvis"` listener using Energy VAD + offline `faster-whisper` (`tiny.en`, `int8`).
 - **Cross-Backend Local Audio:** Uses `sounddevice` when PortAudio is present and automatically falls back to Linux PipeWire (`pw-record`/`pw-play`) or ALSA (`arecord`/`aplay`).
-- **Offline Neural TTS:** Uses `piper-tts` (`jarvis voice-setup` downloads `en_US-lessac-medium` locally) with automatic fallback to OS `espeak-ng` / `spd-say`.
-- **Three Voice Modes:** `--mode wake` (hands-free), `--mode ptt` (push-to-talk), and `--mode once` (single voice turn), plus `jarvis speak "..."` and `jarvis digest --fresh --speak`.
+- **Offline Neural TTS:** Uses `piper-tts` (`jarvis voice-setup`) with automatic fallback to OS `espeak-ng` / `spd-say` (and browser speech in Web UI).
+- **Four Voice Modes:** `--mode hold` (default walkie-talkie), `--mode ptt`, `--mode wake`, and `--mode once`, plus `jarvis speak "..."` and `jarvis digest --fresh --speak`.
 
 ## Setup
 

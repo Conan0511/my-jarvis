@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -43,6 +43,10 @@ from myjarvis.scheduler.digest import BriefingStore, generate_morning_digest
 from myjarvis.scheduler.runner import JarvisScheduler
 from myjarvis.skills.catalog import SkillCatalog
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
+from myjarvis.voice.audio import decode_audio_to_pcm16
+from myjarvis.voice.loop import VoiceAssistantLoop
+from myjarvis.voice.stt import LocalWhisperSTT, SpeechToText
+from myjarvis.voice.tts import LocalTTS, clean_text_for_speech, piper_voice_paths
 
 
 class ChatRequest(BaseModel):
@@ -116,6 +120,7 @@ def create_app(
     db: Database | None = None,
     rag: LocalRAG | None = None,
     model_override: Model | None = None,
+    stt_override: SpeechToText | None = None,
     start_scheduler: bool = True,
     static_dir: Path | None = None,
 ) -> FastAPI:
@@ -125,6 +130,10 @@ def create_app(
     rag_engine = rag or LocalRAG.from_config(config, database)
     scheduler = JarvisScheduler(config, database, model=model_override)
     dist_dir = (static_dir or _resolve_default_static_dir(config)).resolve()
+    shared_stt: SpeechToText = stt_override or LocalWhisperSTT(
+        model_name=config.voice.whisper_model,
+        compute_type=config.voice.whisper_compute_type,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -456,6 +465,73 @@ def create_app(
     @app.get("/api/evals/optimizations")
     def api_list_optimizations(limit: int = 20) -> list[dict]:
         return [asdict(r) for r in OptimizationStore(database).list_recent(limit=limit)]
+
+    @app.post("/api/voice/turn")
+    async def api_voice_turn(
+        audio: UploadFile = File(...),
+        session_id: str = Form("default"),
+        skill: str | None = Form(None),
+        route: Literal["auto", "local", "cloud"] = Form("auto"),
+        speak: bool = Form(True),
+    ) -> dict:
+        """Accept a hold-to-talk audio recording, transcribe locally, and run MyJarvis."""
+        import base64
+
+        raw_bytes = await audio.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty audio upload.")
+
+        try:
+            pcm_bytes = decode_audio_to_pcm16(
+                raw_bytes, target_sample_rate=config.voice.sample_rate
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Audio decode failed: {exc}") from exc
+
+        voice_loop = VoiceAssistantLoop(
+            config,
+            database,
+            session_id=session_id,
+            pinned_skill=skill or None,
+            force_cloud=(route == "cloud"),
+            force_local=(route == "local"),
+            injected_model=model_override,
+            speak_replies=False,
+            stt=shared_stt,
+        )
+        turn = await voice_loop.process_pcm_turn(pcm_bytes)
+        if turn is None:
+            raise HTTPException(
+                status_code=422,
+                detail="No intelligible speech detected in recording.",
+            )
+
+        audio_wav_b64: str | None = None
+        if speak:
+            voices_dir = config.voice.resolved_voices_dir()
+            onnx_path, _ = piper_voice_paths(voices_dir, config.voice.piper_voice)
+            if onnx_path.is_file():
+                try:
+                    tts = LocalTTS(
+                        piper_voice=config.voice.piper_voice,
+                        voices_dir=voices_dir,
+                    )
+                    spoken_clean = clean_text_for_speech(turn.response)
+                    if spoken_clean:
+                        wav_out = tts._synthesize_piper_wav(spoken_clean)
+                        audio_wav_b64 = base64.b64encode(wav_out).decode("ascii")
+                except Exception:
+                    audio_wav_b64 = None
+
+        return {
+            "transcript": turn.transcript,
+            "response": turn.response,
+            "trace_id": turn.trace_id,
+            "latency_ms": turn.latency_ms,
+            "route_target": turn.route_target,
+            "model_name": turn.model_name,
+            "audio_wav_b64": audio_wav_b64,
+        }
 
     # Serve compiled Vite + React SPA if present
     assets_dir = dist_dir / "assets"

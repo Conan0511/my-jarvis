@@ -4,21 +4,27 @@ from __future__ import annotations
 
 import array
 import io
+import threading
 import wave
 from pathlib import Path
 
+from fastapi.testclient import TestClient
 from pydantic_ai.models.test import TestModel
 
 from myjarvis.core.config import JarvisConfig
 from myjarvis.memory.db import Database
 from myjarvis.memory.store import SessionStore
+from myjarvis.server.app import create_app
 from myjarvis.traces.logger import TraceLogger
 from myjarvis.voice.audio import (
+    capture_until_event,
     capture_utterance_from_frames,
+    decode_audio_to_pcm16,
     pcm16_rms,
     pcm16_to_wav_bytes,
     synthesize_chime_wav,
 )
+from myjarvis.voice.hold import parse_kitty_key_event, resolve_hold_key
 from myjarvis.voice.loop import VoiceAssistantLoop
 from myjarvis.voice.tts import clean_text_for_speech
 from myjarvis.voice.wakeword import extract_wake_command
@@ -184,3 +190,59 @@ async def test_voice_loop_wake_word_single_breath_and_two_step(tmp_path: Path) -
     saved_msgs = SessionStore(db).load_messages("voice-test")
     assert len(saved_msgs) >= 4
     assert TraceLogger(db).stats().total_runs == 2
+
+
+def test_hold_to_talk_capture_and_key_helpers() -> None:
+    assert resolve_hold_key("space") == (" ", 32)
+    assert resolve_hold_key("v") == ("v", ord("v"))
+
+    assert parse_kitty_key_event("\x1b[32;1:1u", 32) == "press"
+    assert parse_kitty_key_event("\x1b[32;1:2u", 32) == "repeat"
+    assert parse_kitty_key_event("\x1b[32;1:3u", 32) == "release"
+    assert parse_kitty_key_event("hello", 32) is None
+
+    frame = _make_pcm_frame(4000)
+    stop_event = threading.Event()
+
+    def frame_gen():
+        for i in range(10):
+            if i == 3:
+                stop_event.set()
+            yield frame
+
+    captured = capture_until_event(frame_gen(), stop_event, frame_ms=100, max_record_s=5.0)
+    assert len(captured) == 4 * len(frame)
+
+    wav = pcm16_to_wav_bytes(captured, sample_rate=16000)
+    decoded = decode_audio_to_pcm16(wav, target_sample_rate=16000)
+    assert decoded == captured
+
+
+def test_fastapi_hold_to_talk_voice_turn_endpoint(tmp_path: Path) -> None:
+    cfg = JarvisConfig()
+    cfg.tools.allowed_paths = [str(tmp_path)]
+    cfg.tools.allow_web_fetch = False
+    db = Database(tmp_path / "jarvis.db")
+
+    app = create_app(
+        cfg,
+        db=db,
+        model_override=TestModel(call_tools=[], custom_output_text="Roger that, walkie-talkie works."),
+        stt_override=_FakeSTT(["Check walkie talkie mode"]),
+        start_scheduler=False,
+        static_dir=tmp_path / "no-dist",
+    )
+
+    wav_bytes = pcm16_to_wav_bytes(_make_pcm_frame(5000), sample_rate=16000)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/voice/turn",
+            files={"audio": ("hold.wav", wav_bytes, "audio/wav")},
+            data={"session_id": "web-voice", "route": "local", "speak": "false"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["transcript"] == "Check walkie talkie mode"
+        assert body["response"] == "Roger that, walkie-talkie works."
+        assert body["trace_id"] >= 1
+
