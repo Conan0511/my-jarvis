@@ -122,7 +122,13 @@ def test_fastpath_executes_direct_commands_and_skips_compound_tasks(monkeypatch)
     assert r2 is not None and r2.tool_name == "open_url" and r2.response == "url:YouTube"
 
     r3 = try_fastpath_command("Open Firefox", cfg)
-    assert r3 is not None and r3.tool_name == "open_application" and r3.response == "app:Firefox"
+    assert r3 is not None and r3.tool_name == "open_application" and r3.response == "app:firefox"
+
+    r_spotify1 = try_fastpath_command("Open my spotify app", cfg)
+    assert r_spotify1 is not None and r_spotify1.tool_name == "open_application" and r_spotify1.response == "app:spotify"
+
+    r_spotify2 = try_fastpath_command("Can you please open my Spotify app?", cfg)
+    assert r_spotify2 is not None and r_spotify2.tool_name == "open_application" and r_spotify2.response == "app:spotify"
 
     r4 = try_fastpath_command("Check battery", cfg)
     assert r4 is not None and r4.tool_name == "get_system_status" and "Battery:" in r4.response

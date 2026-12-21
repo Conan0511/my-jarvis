@@ -19,8 +19,14 @@ _COMPOUND_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Optional conversational politeness / wake prefixes stripped before matching
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey\s+jarvis|jarvis)[,\s]+)?(?:(?:can|could|would|will)\s+you\s+|please\s+)*",
+    re.IGNORECASE,
+)
+
 _OPEN_APP_RE = re.compile(
-    r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?([a-z0-9 ._+-]{2,32})[.!?]*$",
+    r"^(?:open|launch|start)\s+(?:(?:the|my|a)\s+)?([a-z0-9 ._+-]{2,40}?)(?:\s+(app|application|program|website|site))?[.!?]*$",
     re.IGNORECASE,
 )
 
@@ -95,7 +101,7 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
     if not config.tools.allow_desktop_control or not config.tools.fastpath_enabled:
         return None
 
-    text = prompt.strip()
+    text = _POLITE_PREFIX_RE.sub("", prompt.strip()).strip()
     if not text or len(text) > 140 or _COMPOUND_RE.search(text):
         return None
 
@@ -172,28 +178,37 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
     # 5. Open website shortcut / URL OR installed desktop app
     if m := _OPEN_APP_RE.match(text):
         target = m.group(1).strip()
-        low = target.lower()
-        if low in desktop.URL_SHORTCUTS or low.startswith(("http://", "https://")) or (
-            "." in low and " " not in low and not low.endswith(".py")
+        kind_hint = (m.group(2) or "").lower()
+        low = desktop.normalize_app_query(target)
+        explicit_app = kind_hint in {"app", "application", "program"}
+        explicit_site = kind_hint in {"website", "site"}
+
+        # If the user explicitly asked for a desktop app (e.g. "open my spotify app"),
+        # always launch the native desktop app and never open it in a browser.
+        if not explicit_site:
+            if explicit_app or low in desktop.APP_ALIASES:
+                return FastPathResult(
+                    tool_name="open_application",
+                    tool_args={"app_name": low},
+                    response=desktop.open_application(low),
+                )
+            installed = desktop.discover_desktop_apps()
+            if low in installed:
+                return FastPathResult(
+                    tool_name="open_application",
+                    tool_args={"app_name": low},
+                    response=desktop.open_application(low),
+                )
+
+        if not explicit_app and (
+            low in desktop.URL_SHORTCUTS
+            or low.startswith(("http://", "https://"))
+            or ("." in low and " " not in low and not low.endswith(".py"))
         ):
             return FastPathResult(
                 tool_name="open_url",
                 tool_args={"url_or_site": target},
                 response=desktop.open_url(target),
-            )
-        if low in desktop.APP_ALIASES:
-            return FastPathResult(
-                tool_name="open_application",
-                tool_args={"app_name": target},
-                response=desktop.open_application(target),
-            )
-        # Check installed .desktop apps directly before falling back to LLM
-        installed = desktop.discover_desktop_apps()
-        if low in installed:
-            return FastPathResult(
-                tool_name="open_application",
-                tool_args={"app_name": target},
-                response=desktop.open_application(target),
             )
 
     # 6. Home file finder (only when explicitly asking to find a file in home/Downloads/Documents/Desktop)

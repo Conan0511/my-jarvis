@@ -14,6 +14,7 @@ DESKTOP_APP_DIRS: tuple[Path, ...] = (
     Path("/usr/local/share/applications"),
     Path("/var/lib/snapd/desktop/applications"),
     Path("/var/lib/flatpak/exports/share/applications"),
+    Path.home() / ".local/share/flatpak/exports/share/applications",
     Path.home() / ".local/share/applications",
 )
 
@@ -37,8 +38,8 @@ APP_ALIASES: dict[str, tuple[str, ...]] = {
     "editor": ("org.kde.kate", "kate", "code"),
     "kate": ("org.kde.kate", "kate"),
     "vlc": ("vlc",),
-    "spotify": ("spotify",),
-    "discord": ("discord",),
+    "spotify": ("spotify_spotify", "com.spotify.Client", "spotify"),
+    "discord": ("discord", "com.discordapp.Discord"),
     "telegram": ("telegram", "org.telegram.desktop"),
     "settings": ("systemsettings", "gnome-control-center"),
 }
@@ -262,9 +263,17 @@ def discover_desktop_apps(
     return catalog
 
 
+def normalize_app_query(app_name: str) -> str:
+    """Strip common spoken filler words like 'my', 'the', and trailing 'app'/'application'."""
+    q = app_name.strip().lower()
+    q = re.sub(r"^(?:the|my|a)\s+", "", q)
+    q = re.sub(r"\s+(?:app|application|program|software|desktop app)$", "", q)
+    return q.strip()
+
+
 def open_application(app_name: str) -> str:
     """Safely launch an installed Linux desktop application by friendly name or .desktop ID."""
-    query = app_name.strip().lower()
+    query = normalize_app_query(app_name)
     if not query:
         return "Please specify an application name to open."
 

@@ -436,13 +436,13 @@ def create_assistant(
 
             @agent.tool
             def open_application(ctx: RunContext[AgentDeps], app_name: str) -> str:
-                """Launch an installed laptop app (e.g. firefox, vs code, dolphin, konsole, calculator, vlc)."""
+                """Launch an installed native desktop app (e.g. spotify, firefox, vs code, dolphin, konsole, calculator, vlc). Always prefer this over open_url for apps."""
                 del ctx
                 return _desktop.open_application(app_name)
 
             @agent.tool
             def open_url(ctx: RunContext[AgentDeps], url_or_site: str) -> str:
-                """Open a website URL or shortcut (youtube, github, gmail, google) in the browser."""
+                """Open a website URL or web shortcut (youtube, github, gmail, google) in the web browser. Do not use for installed desktop apps like Spotify."""
                 del ctx
                 return _desktop.open_url(url_or_site)
 
