@@ -23,12 +23,15 @@ def test_select_tool_groups_avoids_tools_on_casual_prompts() -> None:
     assert "memory" in select_tool_groups("Remember that I prefer dark mode", tool_mode="auto")
     assert "shell" in select_tool_groups("Run pytest in the terminal", tool_mode="auto")
     assert "rag" in select_tool_groups("Search my indexed notes for SQLite", tool_mode="auto")
-    assert "desktop" in select_tool_groups("Set volume to 60 percent", tool_mode="auto")
-    assert "desktop" in select_tool_groups("Open Firefox and check battery", tool_mode="auto")
+    assert select_tool_groups("Set volume to 60 percent", tool_mode="auto") == {"desktop_volume"}
+    assert select_tool_groups("Open Firefox and check battery", tool_mode="auto") == {
+        "desktop_apps",
+        "desktop_status",
+    }
 
     assert select_tool_groups("Read README.md", tool_mode="none") == set()
-    assert len(select_tool_groups("Hi", tool_mode="all")) == 7
-    assert len(select_tool_groups("Hi", tool_mode="auto", pinned_skill="code-reviewer")) == 7
+    assert len(select_tool_groups("Hi", tool_mode="all")) == 12
+    assert len(select_tool_groups("Hi", tool_mode="auto", pinned_skill="code-reviewer")) == 12
 
 
 def test_trim_message_history_keeps_clean_turn_boundary() -> None:

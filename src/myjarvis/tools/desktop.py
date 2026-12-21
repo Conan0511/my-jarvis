@@ -70,17 +70,20 @@ SKIP_SEARCH_DIRS: frozenset[str] = frozenset(
 )
 
 
-def _run_cmd(cmd: list[str], *, input_text: str | None = None, timeout: float = 5.0) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        cmd,
-        input=input_text,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-        check=False,
-    )
-    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+def _run_cmd(cmd: list[str], *, input_text: str | None = None, timeout: float = 3.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=input_text,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", f"command timed out after {timeout}s"
 
 
 def _read_battery_status() -> str:
@@ -123,11 +126,15 @@ def _read_memory_status() -> str:
 def _read_wifi_ssid() -> str:
     if not shutil.which("nmcli"):
         return "unknown"
-    code, out, _ = _run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+    # Read active connections from NetworkManager memory (instant ~10ms, never triggers a slow Wi-Fi radio rescan)
+    code, out, _ = _run_cmd(
+        ["nmcli", "-t", "-f", "TYPE,NAME", "connection", "show", "--active"],
+        timeout=1.5,
+    )
     if code != 0 or not out:
         return "disconnected"
     for line in out.splitlines():
-        if line.startswith("yes:"):
+        if line.startswith("802-11-wireless:"):
             ssid = line.split(":", 1)[1].strip()
             return ssid or "connected"
     return "disconnected"

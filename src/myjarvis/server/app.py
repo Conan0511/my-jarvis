@@ -42,6 +42,7 @@ from myjarvis.memory.store import MemoryStore, SessionStore
 from myjarvis.scheduler.digest import BriefingStore, generate_morning_digest
 from myjarvis.scheduler.runner import JarvisScheduler
 from myjarvis.skills.catalog import SkillCatalog
+from myjarvis.tools.fastpath import try_fastpath_command
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 from myjarvis.voice.audio import decode_audio_to_pcm16
 from myjarvis.voice.loop import VoiceAssistantLoop
@@ -202,6 +203,69 @@ def create_app(
         if req.skill and skills_catalog.get(req.skill) is None:
             raise HTTPException(status_code=404, detail=f"Skill '{req.skill}' not found")
 
+        # Instant (<50ms) deterministic fast-path for direct desktop commands in Web UI
+        if req.skill is None and req.route != "cloud":
+            t_fp = time.perf_counter()
+            fp = try_fastpath_command(req.prompt, config)
+            if fp is not None:
+                latency_ms = max(1, int((time.perf_counter() - t_fp) * 1000))
+                fp_msgs = [
+                    ModelRequest(parts=[UserPromptPart(content=req.prompt)]),
+                    ModelResponse(parts=[TextPart(content=fp.response)]),
+                ]
+                sessions.save_messages(req.session_id, [*history, *fp_msgs])
+                trace_id = TraceLogger(database).log_run(
+                    session_id=req.session_id,
+                    route_target="local",
+                    model_name="fastpath",
+                    prompt=req.prompt,
+                    response=fp.response,
+                    tool_calls=[{"tool": fp.tool_name, "args": fp.tool_args}],
+                    latency_ms=latency_ms,
+                    input_tokens=0,
+                    output_tokens=0,
+                )
+
+                async def fastpath_stream() -> AsyncIterator[str]:
+                    yield _sse_event(
+                        "meta",
+                        {
+                            "session_id": req.session_id,
+                            "route_target": "local",
+                            "model_name": "fastpath",
+                            "reason": f"instant {fp.tool_name}",
+                            "skill": None,
+                        },
+                    )
+                    yield _sse_event("delta", {"text": fp.response})
+                    yield _sse_event(
+                        "done",
+                        {
+                            "trace_id": trace_id,
+                            "latency_ms": latency_ms,
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "tool_calls": [fp.tool_name],
+                        },
+                    )
+
+                return StreamingResponse(
+                    fastpath_stream(),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+
+        tool_groups = select_tool_groups(
+            req.prompt,
+            tool_mode=config.agent.tool_mode,
+            pinned_skill=req.skill,
+        )
+        effective_max_tokens = (
+            max(config.local.max_tokens, config.tools.tool_max_tokens)
+            if tool_groups
+            else config.local.max_tokens
+        )
+
         if model_override is not None:
             chosen_model: Model = model_override
             route_target = "local"
@@ -214,6 +278,7 @@ def create_app(
                     req.prompt,
                     force_cloud=(req.route == "cloud"),
                     force_local=(req.route == "local"),
+                    max_tokens=effective_max_tokens,
                 )
             except RuntimeError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -229,11 +294,6 @@ def create_app(
             db=database,
             rag=rag_engine,
             skills=skills_catalog,
-            pinned_skill=req.skill,
-        )
-        tool_groups = select_tool_groups(
-            req.prompt,
-            tool_mode=config.agent.tool_mode,
             pinned_skill=req.skill,
         )
         agent = create_assistant(config, model=chosen_model, tool_groups=tool_groups)

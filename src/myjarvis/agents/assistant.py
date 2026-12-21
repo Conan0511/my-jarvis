@@ -22,21 +22,32 @@ from myjarvis.tools.shell import ConfirmFn, ShellRunner
 from myjarvis.tools.web import fetch_webpage as _fetch_webpage
 from myjarvis.tools.web import search_web as _search_web
 
-ALL_TOOL_GROUPS: frozenset[str] = frozenset(
-    {"filesystem", "shell", "memory", "rag", "skills", "web", "desktop"}
+DESKTOP_MICRO_GROUPS: frozenset[str] = frozenset(
+    {
+        "desktop_status",
+        "desktop_volume",
+        "desktop_apps",
+        "desktop_media",
+        "desktop_files",
+        "desktop_misc",
+    }
 )
 
-# Lightweight intent regexes so casual prompts send 0 tool schemas (~10-20x faster CPU prefill).
+ALL_TOOL_GROUPS: frozenset[str] = frozenset(
+    {"filesystem", "shell", "memory", "rag", "skills", "web"} | DESKTOP_MICRO_GROUPS
+)
+
+# Lightweight intent regexes so casual prompts send 0 tool schemas and tool prompts send only 1-3 schemas.
 _GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
     "filesystem": re.compile(
         r"\b(file|files|folder|folders|dir|directory|directories|read|write|create|edit|"
         r"summarize|review|code|repo|repository|project|workspace|path|list_directory|"
-        r"read_file|write_file)\b|\.(py|md|toml|json|ts|tsx|js|txt|yaml|yml|sh|sql)\b|/",
+        r"read_file|write_file|script|todo list)\b|\.(py|md|toml|json|ts|tsx|js|txt|yaml|yml|sh|sql)\b|/",
         re.IGNORECASE,
     ),
     "shell": re.compile(
         r"\b(shell|bash|terminal|command|run|execute|pytest|git|pip|npm|uv|ls|grep|curl|"
-        r"run_shell|script|compile|build|test|tests)\b",
+        r"run_shell|compile|build|test|tests)\b",
         re.IGNORECASE,
     ),
     "memory": re.compile(
@@ -60,13 +71,29 @@ _GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
         r"|https?://",
         re.IGNORECASE,
     ),
-    "desktop": re.compile(
-        r"\b(open|launch|start|volume|mute|unmute|louder|quieter|sound|audio|"
-        r"battery|ram|memory usage|cpu|disk|storage|wifi|wi-fi|system status|"
-        r"firefox|brave|edge|chrome|vscode|vs code|dolphin|konsole|kate|vlc|"
-        r"spotify|youtube|github|gmail|calculator|settings|browser|"
-        r"play|pause|resume|next track|previous track|music|media|"
-        r"find|locate|downloads|documents|desktop|clipboard|copy|paste|notify|notification)\b",
+    "desktop_status": re.compile(
+        r"\b(battery|ram|memory usage|cpu|disk|storage|wifi|wi-fi|system status|laptop status)\b",
+        re.IGNORECASE,
+    ),
+    "desktop_volume": re.compile(
+        r"\b(volume|mute|unmute|louder|quieter|sound|audio)\b",
+        re.IGNORECASE,
+    ),
+    "desktop_apps": re.compile(
+        r"\b(open|launch|start|firefox|brave|edge|chrome|vscode|vs code|dolphin|konsole|kate|vlc|"
+        r"spotify|youtube|github|gmail|calculator|settings|browser)\b",
+        re.IGNORECASE,
+    ),
+    "desktop_media": re.compile(
+        r"\b(play|pause|resume|next track|previous track|music|media|song)\b",
+        re.IGNORECASE,
+    ),
+    "desktop_files": re.compile(
+        r"\b(find|locate|downloads|documents|desktop)\b",
+        re.IGNORECASE,
+    ),
+    "desktop_misc": re.compile(
+        r"\b(clipboard|copy|paste|notify|notification)\b",
         re.IGNORECASE,
     ),
 }
@@ -201,11 +228,20 @@ def create_assistant(
     all enabled tools are registered.
     """
     active_groups = ALL_TOOL_GROUPS if tool_groups is None else set(tool_groups)
+    # Backwards-compatible alias: "desktop" expands to all desktop micro-groups
+    if "desktop" in active_groups:
+        active_groups.discard("desktop")
+        active_groups.update(DESKTOP_MICRO_GROUPS)
 
-    if voice_mode:
+    if voice_mode and not active_groups:
         base_instructions = (
             f"You are {config.agent.name}, a fast local voice assistant. "
             "Reply in 1 to 3 short, natural spoken sentences without Markdown formatting."
+        )
+    elif voice_mode:
+        base_instructions = (
+            f"You are {config.agent.name}, a fast local voice assistant. "
+            "Call the required tool directly in one step without preamble, then confirm briefly in 1 short spoken sentence."
         )
     elif not active_groups:
         base_instructions = (
@@ -214,8 +250,8 @@ def create_assistant(
     else:
         base_instructions = (
             f"You are {config.agent.name}, a concise, local-first personal AI assistant.\n"
-            "- Use your attached tools when needed and never invent file contents or command output.\n"
-            "- Respect filesystem and shell safety boundaries."
+            "- Call the required tool directly without preamble, then report the result concisely.\n"
+            "- Never invent file contents or command output; respect safety boundaries."
         )
 
     agent: Agent[AgentDeps, str] = Agent(
@@ -376,68 +412,80 @@ def create_assistant(
             except Exception as exc:
                 return f"Web fetch failed: {exc}"
 
-    if "desktop" in active_groups and config.tools.allow_desktop_control:
+    if config.tools.allow_desktop_control:
 
-        @agent.tool
-        def get_system_status(ctx: RunContext[AgentDeps]) -> str:
-            """Check laptop battery, RAM, CPU load, disk space, speaker volume, and Wi-Fi."""
-            del ctx
-            return _desktop.get_system_status()
+        if "desktop_status" in active_groups:
 
-        @agent.tool
-        def control_volume(
-            ctx: RunContext[AgentDeps], action: str, level: int | None = None
-        ) -> str:
-            """Control speaker volume. action: get, set (with level 0-100), up, down, mute, unmute, toggle."""
-            del ctx
-            return _desktop.control_volume(action, level=level)
+            @agent.tool
+            def get_system_status(ctx: RunContext[AgentDeps]) -> str:
+                """Check laptop battery, RAM, CPU load, disk space, speaker volume, and Wi-Fi."""
+                del ctx
+                return _desktop.get_system_status()
 
-        @agent.tool
-        def open_application(ctx: RunContext[AgentDeps], app_name: str) -> str:
-            """Launch an installed laptop app (e.g. firefox, vs code, dolphin, konsole, calculator, vlc)."""
-            del ctx
-            return _desktop.open_application(app_name)
+        if "desktop_volume" in active_groups:
 
-        @agent.tool
-        def open_url(ctx: RunContext[AgentDeps], url_or_site: str) -> str:
-            """Open a website URL or shortcut (youtube, github, gmail, google) in the browser."""
-            del ctx
-            return _desktop.open_url(url_or_site)
+            @agent.tool
+            def control_volume(
+                ctx: RunContext[AgentDeps], action: str, level: int | None = None
+            ) -> str:
+                """Control speaker volume. action: get, set (with level 0-100), up, down, mute, unmute, toggle."""
+                del ctx
+                return _desktop.control_volume(action, level=level)
 
-        @agent.tool
-        def control_media(ctx: RunContext[AgentDeps], action: str) -> str:
-            """Control media playback (play-pause, play, pause, next, previous, stop)."""
-            del ctx
-            return _desktop.control_media(action)
+        if "desktop_apps" in active_groups:
 
-        @agent.tool
-        def find_local_files(
-            ctx: RunContext[AgentDeps], query: str, folder: str = "~"
-        ) -> str:
-            """Search for files by filename inside your home folder (e.g. Downloads, Documents, Desktop)."""
-            del ctx
-            return _desktop.find_local_files(query, folder=folder)
+            @agent.tool
+            def open_application(ctx: RunContext[AgentDeps], app_name: str) -> str:
+                """Launch an installed laptop app (e.g. firefox, vs code, dolphin, konsole, calculator, vlc)."""
+                del ctx
+                return _desktop.open_application(app_name)
 
-        @agent.tool
-        def open_local_path(ctx: RunContext[AgentDeps], path: str) -> str:
-            """Open a local file or folder inside your home directory with its default app."""
-            del ctx
-            return _desktop.open_local_path(path)
+            @agent.tool
+            def open_url(ctx: RunContext[AgentDeps], url_or_site: str) -> str:
+                """Open a website URL or shortcut (youtube, github, gmail, google) in the browser."""
+                del ctx
+                return _desktop.open_url(url_or_site)
 
-        @agent.tool
-        def send_notification(
-            ctx: RunContext[AgentDeps], title: str, message: str
-        ) -> str:
-            """Display a native desktop notification banner."""
-            del ctx
-            return _desktop.send_notification(title, message)
+        if "desktop_media" in active_groups:
 
-        @agent.tool
-        def clipboard(
-            ctx: RunContext[AgentDeps], action: str, text: str | None = None
-        ) -> str:
-            """Read ('read') or write ('write' with text) the desktop clipboard."""
-            del ctx
-            return _desktop.manage_clipboard(action, text=text)
+            @agent.tool
+            def control_media(ctx: RunContext[AgentDeps], action: str) -> str:
+                """Control media playback (play-pause, play, pause, next, previous, stop)."""
+                del ctx
+                return _desktop.control_media(action)
+
+        if "desktop_files" in active_groups:
+
+            @agent.tool
+            def find_local_files(
+                ctx: RunContext[AgentDeps], query: str, folder: str = "~"
+            ) -> str:
+                """Search for files by filename inside your home folder (e.g. Downloads, Documents, Desktop)."""
+                del ctx
+                return _desktop.find_local_files(query, folder=folder)
+
+            @agent.tool
+            def open_local_path(ctx: RunContext[AgentDeps], path: str) -> str:
+                """Open a local file or folder inside your home directory with its default app."""
+                del ctx
+                return _desktop.open_local_path(path)
+
+        if "desktop_misc" in active_groups:
+
+            @agent.tool
+            def send_notification(
+                ctx: RunContext[AgentDeps], title: str, message: str
+            ) -> str:
+                """Display a native desktop notification banner."""
+                del ctx
+                return _desktop.send_notification(title, message)
+
+            @agent.tool
+            def clipboard(
+                ctx: RunContext[AgentDeps], action: str, text: str | None = None
+            ) -> str:
+                """Read ('read') or write ('write' with text) the desktop clipboard."""
+                del ctx
+                return _desktop.manage_clipboard(action, text=text)
 
     return agent

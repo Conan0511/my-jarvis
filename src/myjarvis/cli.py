@@ -11,6 +11,7 @@ from pathlib import Path
 
 import typer
 import uvicorn
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
@@ -35,6 +36,7 @@ from myjarvis.memory.store import MemoryStore, SessionStore
 from myjarvis.scheduler.digest import BriefingStore, generate_morning_digest
 from myjarvis.server.app import create_app
 from myjarvis.skills.catalog import SkillCatalog
+from myjarvis.tools.fastpath import try_fastpath_command
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 from myjarvis.voice.audio import (
     AudioPlayer,
@@ -104,13 +106,36 @@ async def _run_turn(
     pinned_skill: str | None = None,
     tool_mode: str | None = None,
 ) -> tuple[list, int]:
-    router = ModelRouter(cfg)
-    decision = router.decide(
-        prompt,
-        force_cloud=force_cloud,
-        force_local=force_local,
-        model_override=model_override,
-    )
+    full_history = list(message_history or [])
+
+    # Instant (<50ms) deterministic fast-path for direct laptop commands
+    if not force_cloud and pinned_skill is None and (tool_mode or cfg.agent.tool_mode) != "none":
+        t_fp = time.perf_counter()
+        fp = try_fastpath_command(prompt, cfg)
+        if fp is not None:
+            latency_ms = max(1, int((time.perf_counter() - t_fp) * 1000))
+            console.print(f"[dim]route: local • fastpath ({fp.tool_name})[/dim]")
+            console.print(fp.response, markup=False, highlight=False)
+            fp_msgs = [
+                ModelRequest(parts=[UserPromptPart(content=prompt)]),
+                ModelResponse(parts=[TextPart(content=fp.response)]),
+            ]
+            all_messages = [*full_history, *fp_msgs]
+            if session_id:
+                SessionStore(db).save_messages(session_id, all_messages)
+            trace_id = TraceLogger(db).log_run(
+                session_id=session_id,
+                route_target="local",
+                model_name="fastpath",
+                prompt=prompt,
+                response=fp.response,
+                tool_calls=[{"tool": fp.tool_name, "args": fp.tool_args}],
+                latency_ms=latency_ms,
+                input_tokens=0,
+                output_tokens=0,
+            )
+            console.print(f"[dim]trace #{trace_id} • {latency_ms}ms • 0 LLM tokens[/dim]")
+            return all_messages, trace_id
 
     effective_tool_mode = tool_mode or cfg.agent.tool_mode
     tool_groups = select_tool_groups(
@@ -118,6 +143,20 @@ async def _run_turn(
         tool_mode=effective_tool_mode,
         pinned_skill=pinned_skill,
     )
+    router = ModelRouter(cfg)
+    effective_max_tokens = (
+        max(cfg.local.max_tokens, cfg.tools.tool_max_tokens)
+        if tool_groups
+        else cfg.local.max_tokens
+    )
+    decision = router.decide(
+        prompt,
+        force_cloud=force_cloud,
+        force_local=force_local,
+        model_override=model_override,
+        max_tokens=effective_max_tokens,
+    )
+
     mcp_toolsets = MCPManager(cfg).build_toolsets() if tool_groups else []
 
     skill_note = f" • skill: {pinned_skill}" if pinned_skill else ""
@@ -139,7 +178,6 @@ async def _run_turn(
     )
     agent = create_assistant(cfg, model=decision.model, tool_groups=tool_groups)
     limits = build_usage_limits(cfg)
-    full_history = list(message_history or [])
     prompt_history = trim_message_history(
         full_history,
         max_messages=cfg.agent.max_history_messages,

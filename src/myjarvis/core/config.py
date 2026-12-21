@@ -45,6 +45,8 @@ class ToolsConfig(BaseModel):
     shell_timeout_seconds: int = Field(default=20, ge=1, le=300)
     allow_web_fetch: bool = True
     allow_desktop_control: bool = True
+    fastpath_enabled: bool = True
+    tool_max_tokens: int = Field(default=512, ge=128, le=4096)
 
 
 class StorageConfig(BaseModel):

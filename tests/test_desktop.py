@@ -8,7 +8,10 @@ from pydantic_ai.models.test import TestModel
 
 from myjarvis.agents.assistant import build_deps, create_assistant
 from myjarvis.core.config import JarvisConfig
+from myjarvis.memory.db import Database
 from myjarvis.tools import desktop
+from myjarvis.tools.fastpath import try_fastpath_command
+from myjarvis.voice.loop import VoiceAssistantLoop
 
 
 def test_get_system_status_returns_all_fields() -> None:
@@ -104,3 +107,49 @@ async def test_assistant_invokes_desktop_status_tool(tmp_path: Path) -> None:
     )
     result = await agent.run("Check my battery and RAM", deps=deps)
     assert "Battery:" in str(result.all_messages())
+
+
+def test_fastpath_executes_direct_commands_and_skips_compound_tasks(monkeypatch) -> None:
+    cfg = JarvisConfig()
+    monkeypatch.setattr(desktop, "control_volume", lambda action, level=None: f"vol:{action}:{level}")
+    monkeypatch.setattr(desktop, "open_url", lambda site: f"url:{site}")
+    monkeypatch.setattr(desktop, "open_application", lambda app: f"app:{app}")
+
+    r1 = try_fastpath_command("Set volume to 60 percent", cfg)
+    assert r1 is not None and r1.tool_name == "control_volume" and r1.response == "vol:set:60"
+
+    r2 = try_fastpath_command("Open YouTube", cfg)
+    assert r2 is not None and r2.tool_name == "open_url" and r2.response == "url:YouTube"
+
+    r3 = try_fastpath_command("Open Firefox", cfg)
+    assert r3 is not None and r3.tool_name == "open_application" and r3.response == "app:Firefox"
+
+    r4 = try_fastpath_command("Check battery", cfg)
+    assert r4 is not None and r4.tool_name == "get_system_status" and "Battery:" in r4.response
+
+    # Compound / creative / file-creation tasks MUST fall through to full LLM agent
+    assert try_fastpath_command("Create a Python script to organize my Downloads", cfg) is None
+    assert try_fastpath_command("Open Firefox and then explain how HTTP works", cfg) is None
+
+
+async def test_voice_loop_uses_fastpath_with_zero_llm_calls(tmp_path: Path) -> None:
+    cfg = JarvisConfig()
+    db = Database(tmp_path / "jarvis.db")
+    spoken: list[str] = []
+
+    class _TTS:
+        def speak(self, text: str) -> None:
+            spoken.append(text)
+
+    loop = VoiceAssistantLoop(
+        cfg,
+        db,
+        session_id="fp-test",
+        speak_replies=True,
+        tts=_TTS(),
+    )
+    turn = await loop.process_text_turn("Check battery")
+    assert turn.model_name == "fastpath"
+    assert "Battery:" in turn.response
+    assert len(spoken) == 1
+

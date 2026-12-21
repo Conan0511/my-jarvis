@@ -27,6 +27,8 @@ confirm_shell = true
 shell_timeout_seconds = 20
 allow_web_fetch = true
 allow_desktop_control = true
+fastpath_enabled = true
+tool_max_tokens = 512
 
 [storage]
 db_path = "~/.myjarvis/jarvis.db"

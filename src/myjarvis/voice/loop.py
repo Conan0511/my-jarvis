@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model
 
 from myjarvis.agents.assistant import (
@@ -23,6 +24,7 @@ from myjarvis.mcp.manager import MCPManager
 from myjarvis.memory.db import Database
 from myjarvis.memory.store import SessionStore
 from myjarvis.skills.catalog import SkillCatalog
+from myjarvis.tools.fastpath import try_fastpath_command
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 from myjarvis.voice.audio import AudioPlayer, AudioRecorder
 from myjarvis.voice.hold import wait_for_hold_and_release
@@ -132,10 +134,58 @@ class VoiceAssistantLoop:
 
         sessions = SessionStore(self.db)
         full_history = sessions.load_messages(self.session_id)
+
+        # Instant (<50ms) deterministic fast-path for direct laptop actions (0 LLM calls)
+        if self.pinned_skill is None:
+            t_fp = time.perf_counter()
+            fp = try_fastpath_command(cleaned, self.config)
+            if fp is not None:
+                latency_ms = max(1, int((time.perf_counter() - t_fp) * 1000))
+                if self.on_text_delta is not None:
+                    self.on_text_delta(fp.response)
+                fp_msgs = [
+                    ModelRequest(parts=[UserPromptPart(content=cleaned)]),
+                    ModelResponse(parts=[TextPart(content=fp.response)]),
+                ]
+                sessions.save_messages(self.session_id, [*full_history, *fp_msgs])
+                trace_id = TraceLogger(self.db).log_run(
+                    session_id=self.session_id,
+                    route_target="local",
+                    model_name="fastpath",
+                    prompt=cleaned,
+                    response=fp.response,
+                    tool_calls=[{"tool": fp.tool_name, "args": fp.tool_args}],
+                    latency_ms=latency_ms,
+                    input_tokens=0,
+                    output_tokens=0,
+                )
+                if self.speak_replies:
+                    self.tts.speak(fp.response)
+                return VoiceTurnResult(
+                    transcript=cleaned,
+                    response=fp.response,
+                    trace_id=trace_id,
+                    latency_ms=latency_ms,
+                    route_target="local",
+                    model_name="fastpath",
+                )
+
         prompt_history = trim_message_history(
             full_history,
             max_messages=min(self.config.agent.max_history_messages, 4),
         )
+        tool_groups = select_tool_groups(
+            cleaned,
+            tool_mode=self.config.agent.tool_mode,
+            pinned_skill=self.pinned_skill,
+        )
+        # Adaptive token & context budget: never truncate write_file / tool-call JSON payloads!
+        effective_max_tokens = (
+            max(self.config.voice.max_tokens, self.config.tools.tool_max_tokens)
+            if tool_groups
+            else self.config.voice.max_tokens
+        )
+        effective_num_ctx = max(self.config.voice.num_ctx, 2048) if tool_groups else self.config.voice.num_ctx
 
         if self.injected_model is not None:
             chosen_model: Model = self.injected_model
@@ -154,8 +204,8 @@ class VoiceAssistantLoop:
                 force_cloud=self.force_cloud,
                 force_local=self.force_local,
                 model_override=effective_override,
-                max_tokens=self.config.voice.max_tokens,
-                num_ctx=self.config.voice.num_ctx,
+                max_tokens=effective_max_tokens,
+                num_ctx=effective_num_ctx,
             )
             chosen_model = decision.model
             route_target = decision.target
@@ -171,11 +221,6 @@ class VoiceAssistantLoop:
             confirm_fn=None,  # Avoid blocking voice loop on terminal shell prompt
             db=self.db,
             skills=skills_catalog,
-            pinned_skill=self.pinned_skill,
-        )
-        tool_groups = select_tool_groups(
-            cleaned,
-            tool_mode=self.config.agent.tool_mode,
             pinned_skill=self.pinned_skill,
         )
         agent = create_assistant(

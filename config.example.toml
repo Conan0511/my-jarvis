@@ -39,6 +39,10 @@ shell_timeout_seconds = 20
 allow_web_fetch = true
 # Safe Linux/Wayland/KDE laptop controls (apps, URLs, volume, media, status, file finder, clipboard)
 allow_desktop_control = true
+# Instant (<50ms) deterministic fast-path for direct laptop commands without LLM round-trips
+fastpath_enabled = true
+# Token budget when tools/file-creation are active (prevents truncated write_file tool calls)
+tool_max_tokens = 512
 
 [storage]
 # Single-file SQLite DB for sessions, long-term memory, traces, and local RAG vectors
