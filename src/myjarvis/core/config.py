@@ -38,10 +38,13 @@ class AgentConfig(BaseModel):
 
 
 class ToolsConfig(BaseModel):
-    allowed_paths: list[str] = Field(default_factory=lambda: ["."])
+    allowed_paths: list[str] = Field(
+        default_factory=lambda: [".", "~/Documents", "~/Downloads", "~/Desktop"]
+    )
     confirm_shell: bool = True
     shell_timeout_seconds: int = Field(default=20, ge=1, le=300)
     allow_web_fetch: bool = True
+    allow_desktop_control: bool = True
 
 
 class StorageConfig(BaseModel):

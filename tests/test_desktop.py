@@ -1,0 +1,106 @@
+"""Tests for Phase 7 safe Linux/Wayland/KDE laptop control tools."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic_ai.models.test import TestModel
+
+from myjarvis.agents.assistant import build_deps, create_assistant
+from myjarvis.core.config import JarvisConfig
+from myjarvis.tools import desktop
+
+
+def test_get_system_status_returns_all_fields() -> None:
+    status = desktop.get_system_status()
+    assert "Battery:" in status
+    assert "RAM:" in status
+    assert "CPU:" in status
+    assert "Disk (~):" in status
+    assert "Volume:" in status
+    assert "Wi-Fi:" in status
+
+
+def test_open_url_validates_schemes_and_shortcuts(monkeypatch) -> None:
+    launched: list[list[str]] = []
+    monkeypatch.setattr(desktop.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "xdg-open" else None)
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda cmd, **_kw: launched.append(cmd))
+
+    msg = desktop.open_url("youtube")
+    assert "https://www.youtube.com" in msg
+    assert launched[-1] == ["/usr/bin/xdg-open", "https://www.youtube.com"]
+
+    msg2 = desktop.open_url("docs.python.org")
+    assert "https://docs.python.org" in msg2
+
+    blocked = desktop.open_url("file:///etc/passwd")
+    assert "Blocked unsafe URL" in blocked
+
+
+def test_discover_and_open_application(tmp_path: Path, monkeypatch) -> None:
+    apps_dir = tmp_path / "apps"
+    apps_dir.mkdir()
+    (apps_dir / "org.kde.kcalc.desktop").write_text(
+        "[Desktop Entry]\nName=KCalc\nExec=kcalc\n", encoding="utf-8"
+    )
+
+    catalog = desktop.discover_desktop_apps(dirs=(apps_dir,))
+    assert "kcalc" in catalog
+    assert catalog["kcalc"] == ("KCalc", "org.kde.kcalc")
+
+    launched: list[list[str]] = []
+    monkeypatch.setattr(desktop, "discover_desktop_apps", lambda: catalog)
+    monkeypatch.setattr(desktop.shutil, "which", lambda cmd: "/usr/bin/gtk-launch" if cmd == "gtk-launch" else None)
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda cmd, **_kw: launched.append(cmd))
+
+    result = desktop.open_application("calculator")
+    assert "Launched KCalc" in result
+    assert launched == [["gtk-launch", "org.kde.kcalc"]]
+
+
+def test_find_local_files_scoped_to_home(tmp_path: Path, monkeypatch) -> None:
+    fake_home = tmp_path / "home"
+    dl = fake_home / "Downloads"
+    dl.mkdir(parents=True)
+    target = dl / "my_resume_2026.pdf"
+    target.write_bytes(b"%PDF-1.4")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    found = desktop.find_local_files("resume", folder="Downloads")
+    assert "my_resume_2026.pdf" in found
+
+    denied = desktop.find_local_files("passwd", folder="/etc")
+    assert "Access denied" in denied
+
+    denied_open = desktop.open_local_path("/etc/hosts")
+    assert "Access denied" in denied_open
+
+
+def test_control_volume_and_media_validation(monkeypatch) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(desktop.shutil, "which", lambda cmd: "/usr/bin/wpctl" if cmd == "wpctl" else None)
+    monkeypatch.setattr(desktop, "_run_cmd", lambda cmd, **_kw: (calls.append(cmd) or (0, "Volume: 0.65", "")))
+
+    res = desktop.control_volume("set", level=150)  # clamped to 100%
+    assert any("100%" in arg for cmd in calls for arg in cmd)
+    assert "Volume set to" in res
+
+    bad_media = desktop.control_media("explode")
+    assert "Unknown media action" in bad_media
+
+
+async def test_assistant_invokes_desktop_status_tool(tmp_path: Path) -> None:
+    cfg = JarvisConfig()
+    cfg.tools.allowed_paths = [str(tmp_path)]
+    cfg.tools.allow_desktop_control = True
+    deps = build_deps(cfg, working_dir=tmp_path)
+
+    agent = create_assistant(
+        cfg,
+        model=TestModel(call_tools=["get_system_status"]),
+        tool_groups={"desktop"},
+        voice_mode=True,
+    )
+    result = await agent.run("Check my battery and RAM", deps=deps)
+    assert "Battery:" in str(result.all_messages())

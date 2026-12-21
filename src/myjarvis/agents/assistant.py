@@ -16,13 +16,14 @@ from myjarvis.memory.db import Database
 from myjarvis.memory.rag import LocalRAG
 from myjarvis.memory.store import MemoryStore
 from myjarvis.skills.catalog import SkillCatalog
+from myjarvis.tools import desktop as _desktop
 from myjarvis.tools.filesystem import PathAccessError, ScopedFilesystem
 from myjarvis.tools.shell import ConfirmFn, ShellRunner
 from myjarvis.tools.web import fetch_webpage as _fetch_webpage
 from myjarvis.tools.web import search_web as _search_web
 
 ALL_TOOL_GROUPS: frozenset[str] = frozenset(
-    {"filesystem", "shell", "memory", "rag", "skills", "web"}
+    {"filesystem", "shell", "memory", "rag", "skills", "web", "desktop"}
 )
 
 # Lightweight intent regexes so casual prompts send 0 tool schemas (~10-20x faster CPU prefill).
@@ -57,6 +58,15 @@ _GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
         r"\b(search|web|internet|online|google|duckduckgo|news|weather|latest|"
         r"price|website|webpage|url|fetch|lookup|look up|search_web|fetch_webpage)\b"
         r"|https?://",
+        re.IGNORECASE,
+    ),
+    "desktop": re.compile(
+        r"\b(open|launch|start|volume|mute|unmute|louder|quieter|sound|audio|"
+        r"battery|ram|memory usage|cpu|disk|storage|wifi|wi-fi|system status|"
+        r"firefox|brave|edge|chrome|vscode|vs code|dolphin|konsole|kate|vlc|"
+        r"spotify|youtube|github|gmail|calculator|settings|browser|"
+        r"play|pause|resume|next track|previous track|music|media|"
+        r"find|locate|downloads|documents|desktop|clipboard|copy|paste|notify|notification)\b",
         re.IGNORECASE,
     ),
 }
@@ -365,5 +375,69 @@ def create_assistant(
                 return await _fetch_webpage(url)
             except Exception as exc:
                 return f"Web fetch failed: {exc}"
+
+    if "desktop" in active_groups and config.tools.allow_desktop_control:
+
+        @agent.tool
+        def get_system_status(ctx: RunContext[AgentDeps]) -> str:
+            """Check laptop battery, RAM, CPU load, disk space, speaker volume, and Wi-Fi."""
+            del ctx
+            return _desktop.get_system_status()
+
+        @agent.tool
+        def control_volume(
+            ctx: RunContext[AgentDeps], action: str, level: int | None = None
+        ) -> str:
+            """Control speaker volume. action: get, set (with level 0-100), up, down, mute, unmute, toggle."""
+            del ctx
+            return _desktop.control_volume(action, level=level)
+
+        @agent.tool
+        def open_application(ctx: RunContext[AgentDeps], app_name: str) -> str:
+            """Launch an installed laptop app (e.g. firefox, vs code, dolphin, konsole, calculator, vlc)."""
+            del ctx
+            return _desktop.open_application(app_name)
+
+        @agent.tool
+        def open_url(ctx: RunContext[AgentDeps], url_or_site: str) -> str:
+            """Open a website URL or shortcut (youtube, github, gmail, google) in the browser."""
+            del ctx
+            return _desktop.open_url(url_or_site)
+
+        @agent.tool
+        def control_media(ctx: RunContext[AgentDeps], action: str) -> str:
+            """Control media playback (play-pause, play, pause, next, previous, stop)."""
+            del ctx
+            return _desktop.control_media(action)
+
+        @agent.tool
+        def find_local_files(
+            ctx: RunContext[AgentDeps], query: str, folder: str = "~"
+        ) -> str:
+            """Search for files by filename inside your home folder (e.g. Downloads, Documents, Desktop)."""
+            del ctx
+            return _desktop.find_local_files(query, folder=folder)
+
+        @agent.tool
+        def open_local_path(ctx: RunContext[AgentDeps], path: str) -> str:
+            """Open a local file or folder inside your home directory with its default app."""
+            del ctx
+            return _desktop.open_local_path(path)
+
+        @agent.tool
+        def send_notification(
+            ctx: RunContext[AgentDeps], title: str, message: str
+        ) -> str:
+            """Display a native desktop notification banner."""
+            del ctx
+            return _desktop.send_notification(title, message)
+
+        @agent.tool
+        def clipboard(
+            ctx: RunContext[AgentDeps], action: str, text: str | None = None
+        ) -> str:
+            """Read ('read') or write ('write' with text) the desktop clipboard."""
+            del ctx
+            return _desktop.manage_clipboard(action, text=text)
 
     return agent

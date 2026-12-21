@@ -22,10 +22,11 @@ tool_mode = "auto"
 max_history_messages = 6
 
 [tools]
-allowed_paths = ["."]
+allowed_paths = [".", "~/Documents", "~/Downloads", "~/Desktop"]
 confirm_shell = true
 shell_timeout_seconds = 20
 allow_web_fetch = true
+allow_desktop_control = true
 
 [storage]
 db_path = "~/.myjarvis/jarvis.db"

@@ -31,12 +31,14 @@ tool_mode = "auto"
 max_history_messages = 6
 
 [tools]
-# Directories the filesystem tool is allowed to read/write
-allowed_paths = ["."]
+# Directories the filesystem tool is allowed to read/write (use ["~"] for whole home folder)
+allowed_paths = [".", "~/Documents", "~/Downloads", "~/Desktop"]
 # Require interactive confirmation before executing shell commands
 confirm_shell = true
 shell_timeout_seconds = 20
 allow_web_fetch = true
+# Safe Linux/Wayland/KDE laptop controls (apps, URLs, volume, media, status, file finder, clipboard)
+allow_desktop_control = true
 
 [storage]
 # Single-file SQLite DB for sessions, long-term memory, traces, and local RAG vectors

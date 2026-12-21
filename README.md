@@ -35,6 +35,13 @@ A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**,
 - **Offline Neural TTS:** Uses `piper-tts` (`jarvis voice-setup`) with automatic fallback to OS `espeak-ng` / `spd-say` (and browser speech in Web UI).
 - **Four Voice Modes:** `--mode hold` (default walkie-talkie), `--mode ptt`, `--mode wake`, and `--mode once`, plus `jarvis speak "..."` and `jarvis digest --fresh --speak`.
 
+### Phase 7 — Safe Linux / Wayland / KDE Laptop Control Tools
+- **System Status:** Ask *"How much battery, RAM, or disk space do I have?"* (`get_system_status`).
+- **Apps & Websites:** Ask *"Open Firefox"*, *"Open VS Code"*, *"Open YouTube"*, or *"Open Calculator"* (`open_application`, `open_url` via `gtk-launch` / `xdg-open`).
+- **Volume & Media:** Ask *"Set volume to 60%"*, *"Mute"*, or *"Pause music"* (`control_volume` via PipeWire `wpctl`, `control_media` via MPRIS2 D-Bus / `playerctl`).
+- **Home File Finder, Clipboard & Notifications:** Safely search/open files across `~` (`find_local_files`, `open_local_path`), read/write clipboard (Wayland / KDE Klipper), and trigger desktop notifications (`notify-send`).
+- **Smart On-Demand Loading:** Desktop tools load automatically only when laptop commands are spoken or typed—keeping casual voice replies fast (~3–5s).
+
 ## Setup
 
 ### 1. Install Python dependencies
@@ -103,3 +110,4 @@ jarvis optimize --target system --policy builtin --apply
 - [x] **Phase 4:** FastAPI server, Vite + React web UI (`jarvis gui`), and scheduled briefings (`morning_digest`)
 - [x] **Phase 5:** Efficiency benchmarking (`jarvis bench`) and local trace / DSPy self-optimization (`jarvis optimize`)
 - [x] **Phase 6:** Local offline voice activation (`jarvis voice`, `"Hey Jarvis"`, `faster-whisper`, `piper-tts`)
+- [x] **Phase 7:** Safe Linux / Wayland / KDE laptop control tools (apps, URLs, volume, media, battery/RAM, file finder, clipboard, notifications)
