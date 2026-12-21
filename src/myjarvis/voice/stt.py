@@ -1,9 +1,17 @@
-"""Offline CPU-friendly speech-to-text powered by faster-whisper."""
+"""Speech-to-text backends: Cloud Gemini/Groq STT (high accuracy) with offline faster-whisper fallback."""
 
 from __future__ import annotations
 
+import base64
 import os
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+import httpx
+
+from myjarvis.voice.audio import pcm16_to_wav_bytes
+
+if TYPE_CHECKING:
+    from myjarvis.core.config import JarvisConfig
 
 
 class SpeechToText(Protocol):
@@ -53,11 +61,27 @@ def normalize_pcm16_to_float32(
     return audio
 
 
+def normalize_pcm16_to_wav_bytes(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 16000,
+) -> bytes | None:
+    """Normalize PCM16 audio and wrap in WAV bytes; returns None if silence."""
+    import numpy as np
+
+    audio_f32 = normalize_pcm16_to_float32(pcm_bytes)
+    if audio_f32 is None:
+        return None
+    pcm_norm = (np.clip(audio_f32, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    return pcm16_to_wav_bytes(pcm_norm, sample_rate=sample_rate)
+
+
 class LocalWhisperSTT:
     """Lazily loads a local faster-whisper model (base.en / int8 on CPU by default)."""
 
     DEFAULT_INITIAL_PROMPT = (
-        "Jarvis, Python, GitHub, SQLite, terminal, files, folders, code, summary."
+        "Jarvis, Spotify, YouTube, VS Code, Firefox, VLC, play, pause, volume, brightness, "
+        "Python, GitHub, SQLite, terminal, files, folders, code, summary."
     )
 
     def __init__(
@@ -67,7 +91,7 @@ class LocalWhisperSTT:
         compute_type: str = "int8",
         device: str = "cpu",
         language: str | None = "en",
-        beam_size: int = 1,
+        beam_size: int = 3,
         cpu_threads: int | None = None,
     ) -> None:
         self.model_name = model_name
@@ -76,6 +100,7 @@ class LocalWhisperSTT:
         self.language = language
         self.beam_size = beam_size
         self.cpu_threads = cpu_threads or (os.cpu_count() or 4)
+        self.label = f"local faster-whisper ({model_name})"
         self._model = None
 
     def _ensure_model(self):
@@ -122,3 +147,189 @@ class LocalWhisperSTT:
         segments, _info = model.transcribe(audio_f32, **kwargs)
         parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
         return " ".join(parts).strip()
+
+
+class CloudGeminiSTT:
+    """High-accuracy cloud speech-to-text using Google Gemini native audio transcription."""
+
+    TRANSCRIBE_PROMPT = (
+        "Transcribe the spoken voice command accurately into plain text. "
+        "Recognize song titles, artist names, and app names accurately "
+        "(e.g., Spotify, YouTube, VS Code, Firefox, Dolphin, Konsole, VLC, Jarvis). "
+        "Return ONLY the exact transcription with no quotes, markdown, or commentary. "
+        "If the audio is silence or unintelligible background noise, return an empty string."
+    )
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model_name: str = "gemini-transcribe-1",
+        timeout: float = 12.0,
+    ) -> None:
+        self.api_key = api_key
+        self.model_name = model_name
+        self.timeout = timeout
+        self.label = f"cloud Gemini ({model_name})"
+
+    def transcribe_pcm16(
+        self,
+        pcm_bytes: bytes,
+        *,
+        sample_rate: int = 16000,
+        use_vad: bool = False,
+    ) -> str:
+        del use_vad
+        if not pcm_bytes:
+            return ""
+        wav_bytes = normalize_pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
+        if wav_bytes is None:
+            return ""
+
+        b64 = base64.b64encode(wav_bytes).decode("ascii")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:generateContent"
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": self.TRANSCRIBE_PROMPT},
+                        {"inline_data": {"mime_type": "audio/wav", "data": b64}},
+                    ]
+                }
+            ],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+        }
+        resp = httpx.post(url, params={"key": self.api_key}, json=payload, timeout=self.timeout)
+        resp.raise_for_status()
+        candidates = resp.json().get("candidates", [])
+        if not candidates:
+            return ""
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(str(p.get("text") or "") for p in parts).strip()
+        return text.strip("\"'` ")
+
+
+class CloudGroqSTT:
+    """Fast cloud speech-to-text using Groq Whisper Large v3 Turbo."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model_name: str = "whisper-large-v3-turbo",
+        language: str | None = "en",
+        timeout: float = 12.0,
+    ) -> None:
+        self.api_key = api_key
+        self.model_name = model_name
+        self.language = language
+        self.timeout = timeout
+        self.label = f"cloud Groq ({model_name})"
+
+    def transcribe_pcm16(
+        self,
+        pcm_bytes: bytes,
+        *,
+        sample_rate: int = 16000,
+        use_vad: bool = False,
+    ) -> str:
+        del use_vad
+        if not pcm_bytes:
+            return ""
+        wav_bytes = normalize_pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
+        if wav_bytes is None:
+            return ""
+
+        data: dict[str, str] = {"model": self.model_name}
+        if self.language:
+            data["language"] = self.language
+        resp = httpx.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            data=data,
+            files={"file": ("voice.wav", wav_bytes, "audio/wav")},
+            timeout=self.timeout,
+        )
+        resp.raise_for_status()
+        return str(resp.json().get("text") or "").strip()
+
+
+class HybridSTT:
+    """Uses high-accuracy cloud STT first and automatically falls back to local Whisper offline."""
+
+    def __init__(self, primary: SpeechToText, fallback: LocalWhisperSTT) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        primary_label = getattr(primary, "label", primary.__class__.__name__)
+        self.label = f"{primary_label} + offline Whisper fallback"
+
+    def transcribe_pcm16(
+        self,
+        pcm_bytes: bytes,
+        *,
+        sample_rate: int = 16000,
+        use_vad: bool = False,
+    ) -> str:
+        if not pcm_bytes:
+            return ""
+        try:
+            return self.primary.transcribe_pcm16(
+                pcm_bytes, sample_rate=sample_rate, use_vad=use_vad
+            )
+        except Exception:
+            return self.fallback.transcribe_pcm16(
+                pcm_bytes, sample_rate=sample_rate, use_vad=use_vad
+            )
+
+
+def build_stt(config: JarvisConfig) -> SpeechToText:
+    """Select the highest-accuracy STT backend available (cloud Gemini/Groq -> local Whisper)."""
+    local = LocalWhisperSTT(
+        model_name=config.voice.whisper_model,
+        compute_type=config.voice.whisper_compute_type,
+        language=config.voice.whisper_language or None,
+        beam_size=config.voice.whisper_beam_size,
+    )
+    backend = (config.voice.stt_backend or "auto").strip().lower()
+    if backend == "local":
+        return local
+
+    cloud_prov = (config.cloud.provider or "").strip().lower()
+    gemini_key = (
+        os.getenv("GEMINI_API_KEY")
+        or (config.cloud.api_key if cloud_prov == "gemini" else None)
+    )
+    groq_key = (
+        os.getenv("GROQ_API_KEY")
+        or (config.cloud.api_key if cloud_prov == "groq" else None)
+    )
+
+    if backend == "gemini" and gemini_key:
+        return HybridSTT(
+            CloudGeminiSTT(api_key=gemini_key, model_name=config.voice.gemini_stt_model),
+            local,
+        )
+    if backend == "groq" and groq_key:
+        return HybridSTT(
+            CloudGroqSTT(api_key=groq_key, language=config.voice.whisper_language or None),
+            local,
+        )
+
+    if backend == "auto" and config.cloud.enabled:
+        if cloud_prov == "groq" and groq_key:
+            return HybridSTT(
+                CloudGroqSTT(api_key=groq_key, language=config.voice.whisper_language or None),
+                local,
+            )
+        if gemini_key:
+            return HybridSTT(
+                CloudGeminiSTT(api_key=gemini_key, model_name=config.voice.gemini_stt_model),
+                local,
+            )
+        if groq_key:
+            return HybridSTT(
+                CloudGroqSTT(api_key=groq_key, language=config.voice.whisper_language or None),
+                local,
+            )
+
+    return local

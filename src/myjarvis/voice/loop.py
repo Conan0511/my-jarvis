@@ -28,7 +28,7 @@ from myjarvis.tools.fastpath import try_fastpath_command
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 from myjarvis.voice.audio import AudioPlayer, AudioRecorder
 from myjarvis.voice.hold import wait_for_hold_and_release
-from myjarvis.voice.stt import LocalWhisperSTT, SpeechToText
+from myjarvis.voice.stt import HybridSTT, LocalWhisperSTT, SpeechToText, build_stt
 from myjarvis.voice.tts import (
     LocalTTS,
     SentenceStreamSplitter,
@@ -86,12 +86,7 @@ class VoiceAssistantLoop:
         )
         self.recorder = recorder or AudioRecorder(sample_rate=config.voice.sample_rate)
         self.player = player or AudioPlayer()
-        self.stt: SpeechToText = stt or LocalWhisperSTT(
-            model_name=config.voice.whisper_model,
-            compute_type=config.voice.whisper_compute_type,
-            language=config.voice.whisper_language or None,
-            beam_size=config.voice.whisper_beam_size,
-        )
+        self.stt: SpeechToText = stt or build_stt(config)
         self.tts: TextToSpeech = tts or LocalTTS(
             piper_voice=config.voice.piper_voice,
             voices_dir=config.voice.resolved_voices_dir(),
@@ -110,10 +105,12 @@ class VoiceAssistantLoop:
         return self._resolved_voice_model
 
     async def warmup(self) -> None:
-        """Pre-load Whisper STT and keep the fast voice LLM warm in RAM (skipped when cloud-always)."""
+        """Pre-load local STT/LLM when running offline; skip heavy CPU preloads when cloud is active."""
         if not self.config.voice.preload_models:
             return
-        if isinstance(self.stt, LocalWhisperSTT):
+        if isinstance(self.stt, HybridSTT):
+            self.on_status(f"STT ready ({self.stt.label}) — instant startup!")
+        elif isinstance(self.stt, LocalWhisperSTT):
             self.on_status(
                 f"Pre-loading Whisper STT ({self.config.voice.whisper_model}, beam={self.config.voice.whisper_beam_size})..."
             )

@@ -185,10 +185,13 @@ class VoiceConfig(BaseModel):
     wake_threshold: float = Field(default=0.5, ge=0.05, le=0.99)
     # "auto" prefers fast 1B-1.5B local models (e.g. qwen2.5:1.5b) if installed in Ollama
     llm_model: str = "auto"
+    # "auto" uses Gemini/Groq cloud STT when configured (with offline Whisper fallback), or "local"
+    stt_backend: str = "auto"
+    gemini_stt_model: str = "gemini-transcribe-1"
     whisper_model: str = "base.en"
     whisper_compute_type: str = "int8"
     whisper_language: str = "en"
-    whisper_beam_size: int = Field(default=1, ge=1, le=5)
+    whisper_beam_size: int = Field(default=3, ge=1, le=5)
     piper_voice: str = "en_US-lessac-medium"
     voices_dir: str = "~/.myjarvis/voices"
     sample_rate: int = Field(default=16000, ge=8000, le=48000)

@@ -54,7 +54,7 @@ from myjarvis.voice.audio import (
     pcm16_to_wav_bytes,
 )
 from myjarvis.voice.loop import VoiceAssistantLoop
-from myjarvis.voice.stt import LocalWhisperSTT
+from myjarvis.voice.stt import build_stt
 from myjarvis.voice.tts import LocalTTS, download_piper_voice
 
 app = typer.Typer(
@@ -1287,11 +1287,8 @@ def voice_test(
     cfg = load_config(config_path)
     recorder = AudioRecorder(sample_rate=cfg.voice.sample_rate)
     player = AudioPlayer()
-    stt = LocalWhisperSTT(
-        model_name=cfg.voice.whisper_model,
-        compute_type=cfg.voice.whisper_compute_type,
-        language=cfg.voice.whisper_language or None,
-    )
+    stt = build_stt(cfg)
+    stt_label = getattr(stt, "label", cfg.voice.whisper_model)
 
     console.print(
         f"[cyan]Recording for {seconds:.1f}s via {recorder.backend}... Speak clearly now![/cyan]"
@@ -1324,12 +1321,12 @@ def voice_test(
         console.print("[dim]Playing back recorded audio...[/dim]")
         player.play_wav(pcm16_to_wav_bytes(pcm, sample_rate=cfg.voice.sample_rate))
 
-    console.print(f"[dim]Transcribing with faster-whisper ({cfg.voice.whisper_model})...[/dim]")
+    console.print(f"[dim]Transcribing with {stt_label}...[/dim]")
     text = stt.transcribe_pcm16(pcm, sample_rate=cfg.voice.sample_rate)
     console.print(
         Panel(
             text or "(no speech detected)",
-            title=f"Transcription ({cfg.voice.whisper_model})",
+            title=f"Transcription ({stt_label})",
             border_style="green" if text else "yellow",
         )
     )

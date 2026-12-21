@@ -46,7 +46,7 @@ from myjarvis.tools.fastpath import try_fastpath_command
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 from myjarvis.voice.audio import decode_audio_to_pcm16
 from myjarvis.voice.loop import VoiceAssistantLoop
-from myjarvis.voice.stt import LocalWhisperSTT, SpeechToText
+from myjarvis.voice.stt import SpeechToText, build_stt
 from myjarvis.voice.tts import LocalTTS, clean_text_for_speech, piper_voice_paths
 
 
@@ -131,12 +131,7 @@ def create_app(
     rag_engine = rag or LocalRAG.from_config(config, database)
     scheduler = JarvisScheduler(config, database, model=model_override)
     dist_dir = (static_dir or _resolve_default_static_dir(config)).resolve()
-    shared_stt: SpeechToText = stt_override or LocalWhisperSTT(
-        model_name=config.voice.whisper_model,
-        compute_type=config.voice.whisper_compute_type,
-        language=config.voice.whisper_language or None,
-        beam_size=config.voice.whisper_beam_size,
-    )
+    shared_stt: SpeechToText = stt_override or build_stt(config)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:

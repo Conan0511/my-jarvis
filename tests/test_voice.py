@@ -331,4 +331,64 @@ async def test_resolve_voice_model_prefers_fast_local_model(monkeypatch) -> None
     assert await router.resolve_voice_model_name("custom:7b") == "custom:7b"
 
 
+def test_cloud_gemini_stt_and_hybrid_offline_fallback(monkeypatch) -> None:
+    from myjarvis.voice import stt as stt_mod
+
+    # 1. build_stt selects HybridSTT(CloudGeminiSTT) when cloud Gemini is enabled
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.dummy-key")
+    cfg = JarvisConfig()
+    cfg.cloud.enabled = True
+    cfg.cloud.provider = "gemini"
+    cfg.cloud.api_key_env = "GEMINI_API_KEY"
+    chosen = stt_mod.build_stt(cfg)
+    assert isinstance(chosen, stt_mod.HybridSTT)
+    assert isinstance(chosen.primary, stt_mod.CloudGeminiSTT)
+
+    # 2. stt_backend="local" forces LocalWhisperSTT even when cloud is enabled
+    cfg.voice.stt_backend = "local"
+    assert isinstance(stt_mod.build_stt(cfg), stt_mod.LocalWhisperSTT)
+
+    # 3. Silence short-circuits with zero HTTP calls
+    calls: list[str] = []
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {
+                "candidates": [
+                    {"content": {"parts": [{"text": "Play The A Team by Ed Sheeran on Spotify"}]}}
+                ]
+            }
+
+    monkeypatch.setattr(
+        stt_mod.httpx,
+        "post",
+        lambda url, **_kw: (calls.append(url) or _FakeResp()),
+    )
+
+    cloud = stt_mod.CloudGeminiSTT(api_key="AQ.dummy-key", model_name="gemini-transcribe-1")
+    assert cloud.transcribe_pcm16(_make_pcm_frame(20)) == ""
+    assert calls == []
+
+    # 4. Real speech calls Gemini Transcribe and returns clean transcript
+    speech = _make_pcm_frame(6000)
+    assert cloud.transcribe_pcm16(speech) == "Play The A Team by Ed Sheeran on Spotify"
+    assert len(calls) == 1 and "gemini-transcribe-1:generateContent" in calls[0]
+
+    # 5. HybridSTT automatically falls back to local Whisper if cloud raises an error
+    class _BrokenPrimary:
+        label = "broken-cloud"
+
+        def transcribe_pcm16(self, *_a, **_kw) -> str:
+            raise RuntimeError("network down")
+
+    fallback = stt_mod.LocalWhisperSTT()
+    monkeypatch.setattr(fallback, "transcribe_pcm16", lambda *_a, **_kw: "offline transcript")
+    hybrid = stt_mod.HybridSTT(_BrokenPrimary(), fallback)
+    assert hybrid.transcribe_pcm16(speech) == "offline transcript"
+
+
+
 
