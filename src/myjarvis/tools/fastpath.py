@@ -64,8 +64,13 @@ _MEDIA_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PLAY_ON_SOURCE_RE = re.compile(
+    r"^play[,:\s]+(?:on|in|with|via)\s+(?:my\s+|the\s+)?(spotify|youtube|vlc|local)(?:\s+app)?[,:\s]+(?:(?:the\s+)?(?:song|track)\s+)?(.+?)[.!?]*$",
+    re.IGNORECASE,
+)
+
 _PLAY_SONG_RE = re.compile(
-    r"^play\s+(.+?)(?:\s+(?:on|in|with|via)\s+(spotify|youtube|vlc|local))?[.!?]*$",
+    r"^play[,:\s]+(?:(?:the\s+)?(?:song|track)\s+)?(.+?)(?:\s+(?:on|in|with|via)\s+(?:my\s+|the\s+)?(spotify|youtube|vlc|local)(?:\s+app)?)?[.!?]*$",
     re.IGNORECASE,
 )
 
@@ -207,14 +212,24 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
             tool_args={"action": action},
             response=desktop.control_media(action),
         )
+    if m := _PLAY_ON_SOURCE_RE.match(text):
+        source = m.group(1).lower()
+        song_query = m.group(2).strip(" ,:-")
+        if song_query:
+            return FastPathResult(
+                tool_name="play_music",
+                tool_args={"query": song_query, "source": source},
+                response=desktop.play_music(song_query, source=source),
+            )
     if m := _PLAY_SONG_RE.match(text):
-        song_query = m.group(1).strip()
+        song_query = m.group(1).strip(" ,:-")
         source = (m.group(2) or "auto").lower()
-        return FastPathResult(
-            tool_name="play_music",
-            tool_args={"query": song_query, "source": source},
-            response=desktop.play_music(song_query, source=source),
-        )
+        if song_query:
+            return FastPathResult(
+                tool_name="play_music",
+                tool_args={"query": song_query, "source": source},
+                response=desktop.play_music(song_query, source=source),
+            )
 
     # 3b. Brightness, screenshot, lock screen
     if m := _SET_BRIGHT_RE.match(text):

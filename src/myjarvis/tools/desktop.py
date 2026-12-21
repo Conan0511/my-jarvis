@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
@@ -534,6 +536,10 @@ _SEARCH_ENGINE_URLS: dict[str, str] = {
 
 _AUDIO_EXTS: frozenset[str] = frozenset({".mp3", ".flac", ".wav", ".ogg", ".m4a", ".opus", ".mp4", ".mkv", ".webm"})
 _YT_VIDEO_ID_RE = re.compile(r'"videoId":"([A-Za-z0-9_-]{11})"')
+_SPOTIFY_TRACK_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
+_SPOTIFY_MPRIS_SVC = "org.mpris.MediaPlayer2.spotify"
+_SPOTIFY_MPRIS_PATH = "/org/mpris/MediaPlayer2"
+_SPOTIFY_TOKEN_CACHE: dict[str, float | str] = {"token": "", "expires_at": 0.0}
 
 
 def _find_local_media_file(query: str) -> Path | None:
@@ -577,14 +583,171 @@ def _resolve_youtube_watch_url(query: str, timeout: float = 5.0) -> str | None:
     return None
 
 
+def _resolve_spotify_via_web_api(query: str, timeout: float = 4.0) -> tuple[str, str] | None:
+    """Resolve exact `spotify:track:<id>` via official Spotify Client Credentials if configured."""
+    client_id = (os.getenv("SPOTIFY_CLIENT_ID") or "").strip()
+    client_secret = (os.getenv("SPOTIFY_CLIENT_SECRET") or "").strip()
+    if not client_id or not client_secret:
+        return None
+
+    try:
+        now = time.monotonic()
+        token = str(_SPOTIFY_TOKEN_CACHE.get("token") or "")
+        expires_at = float(_SPOTIFY_TOKEN_CACHE.get("expires_at") or 0.0)
+        if not token or now >= expires_at - 30.0:
+            tok_resp = httpx.post(
+                "https://accounts.spotify.com/api/token",
+                data={"grant_type": "client_credentials"},
+                auth=(client_id, client_secret),
+                timeout=timeout,
+            )
+            tok_resp.raise_for_status()
+            tok_data = tok_resp.json()
+            token = str(tok_data.get("access_token") or "")
+            ttl = float(tok_data.get("expires_in") or 3600)
+            if not token:
+                return None
+            _SPOTIFY_TOKEN_CACHE["token"] = token
+            _SPOTIFY_TOKEN_CACHE["expires_at"] = now + ttl
+
+        search_resp = httpx.get(
+            "https://api.spotify.com/v1/search",
+            params={"q": query, "type": "track", "limit": 1},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=timeout,
+        )
+        search_resp.raise_for_status()
+        items = search_resp.json().get("tracks", {}).get("items", [])
+        if not items:
+            return None
+        track = items[0]
+        track_id = str(track.get("id") or "")
+        if not _SPOTIFY_TRACK_ID_RE.match(track_id):
+            return None
+        title = str(track.get("name") or query).strip()
+        artists = ", ".join(a.get("name", "") for a in track.get("artists", []) if a.get("name"))
+        label = f"{title} — {artists}" if artists else title
+        return f"spotify:track:{track_id}", label
+    except Exception:
+        return None
+
+
+def _resolve_spotify_via_genius(query: str, timeout: float = 4.0) -> tuple[str, str] | None:
+    """Resolve `spotify:track:<id>` without API keys using Genius's public song metadata JSON."""
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"}
+    try:
+        with httpx.Client(headers=headers, timeout=timeout, follow_redirects=True) as client:
+            resp = client.get(
+                "https://genius.com/api/search/song",
+                params={"q": query, "per_page": 2},
+            )
+            resp.raise_for_status()
+            sections = resp.json().get("response", {}).get("sections", [])
+            hits = sections[0].get("hits", []) if sections else []
+            for hit in hits[:2]:
+                song_id = hit.get("result", {}).get("id")
+                if not song_id:
+                    continue
+                detail = client.get(f"https://genius.com/api/songs/{song_id}")
+                if detail.status_code != 200:
+                    continue
+                song = detail.json().get("response", {}).get("song", {})
+                track_id = str(song.get("spotify_uuid") or "").strip()
+                if not track_id:
+                    for media in song.get("media", []):
+                        if media.get("provider") == "spotify" and media.get("url"):
+                            candidate = str(media["url"]).rstrip("/").split("/")[-1].split("?")[0]
+                            if _SPOTIFY_TRACK_ID_RE.match(candidate):
+                                track_id = candidate
+                                break
+                if _SPOTIFY_TRACK_ID_RE.match(track_id):
+                    title = str(song.get("title") or query).strip()
+                    artist = str(song.get("primary_artist", {}).get("name") or "").strip()
+                    label = f"{title} — {artist}" if artist else title
+                    return f"spotify:track:{track_id}", label
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_spotify_track(query: str) -> tuple[str, str] | None:
+    """Resolve a spoken song query to `(spotify:track:<id>, display_label)`."""
+    return _resolve_spotify_via_web_api(query) or _resolve_spotify_via_genius(query)
+
+
+def _is_spotify_mpris_active() -> bool:
+    """Return True if the Spotify desktop app is currently registered on MPRIS2 D-Bus."""
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+    if not qdbus:
+        return False
+    code, out, _ = _run_cmd([qdbus], timeout=1.5)
+    return code == 0 and any(line.strip() == _SPOTIFY_MPRIS_SVC for line in out.splitlines())
+
+
+def _open_spotify_uri_via_mpris(uri: str) -> bool:
+    """Ask the running Spotify desktop app to open & immediately play a `spotify:track:` URI."""
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+    if not qdbus:
+        return False
+    code, _, _ = _run_cmd(
+        [qdbus, _SPOTIFY_MPRIS_SVC, _SPOTIFY_MPRIS_PATH, "org.mpris.MediaPlayer2.Player.OpenUri", uri],
+        timeout=2.5,
+    )
+    return code == 0
+
+
+def _schedule_mpris_autoplay_after_launch(uri: str, max_wait_seconds: float = 12.0) -> None:
+    """Wait briefly in the background for cold-launched Spotify to appear on D-Bus, then play URI."""
+    def _worker() -> None:
+        deadline = time.monotonic() + max_wait_seconds
+        while time.monotonic() < deadline:
+            if _is_spotify_mpris_active():
+                time.sleep(0.6)
+                _open_spotify_uri_via_mpris(uri)
+                return
+            time.sleep(0.5)
+
+    threading.Thread(target=_worker, daemon=True, name="jarvis-spotify-autoplay").start()
+
+
+def _launch_spotify_uri(uri: str, *, allow_bg_autoplay: bool = True) -> bool:
+    """Launch the native Spotify desktop app with a `spotify:` URI."""
+    spotify_bin = shutil.which("spotify")
+    opener = shutil.which("xdg-open") or shutil.which("kioclient")
+    if spotify_bin:
+        subprocess.Popen(
+            [spotify_bin, f"--uri={uri}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    elif opener:
+        cmd = [opener, uri] if opener.endswith("xdg-open") else [opener, "exec", uri]
+        subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    else:
+        return False
+
+    if allow_bg_autoplay and uri.startswith("spotify:track:") and (shutil.which("qdbus6") or shutil.which("qdbus")):
+        _schedule_mpris_autoplay_after_launch(uri)
+    return True
+
+
 def play_music(query: str, source: str = "auto") -> str:
     """
-    Play a specific song or video across local files (VLC), YouTube (auto-play), or Spotify app.
+    Play a specific song or video across local files (VLC), Spotify desktop app, or YouTube.
 
-    - `source="spotify"`: opens `spotify:search:<query>` directly in the native Spotify desktop app.
+    - `source="spotify"`: resolves a direct `spotify:track:<id>` URI and starts playback immediately
+      via Spotify's MPRIS2 D-Bus `OpenUri` (or launches Spotify + auto-plays), falling back to
+      `spotify:search:` only if no direct track ID can be resolved.
     - `source="youtube"`: resolves the top YouTube watch URL and opens it for immediate playback.
     - `source="local"`: finds a matching local media file in ~/Music, ~/Videos, or ~/Downloads and plays in VLC.
-    - `source="auto"`: checks local ~/Music first, then auto-plays top YouTube match in your browser.
+    - `source="auto"`: checks local ~/Music first, then plays directly in Spotify if it is already
+      running, otherwise auto-plays the top YouTube match in your browser.
     """
     cleaned = query.strip()
     if not cleaned:
@@ -594,26 +757,22 @@ def play_music(query: str, source: str = "auto") -> str:
     opener = shutil.which("xdg-open") or shutil.which("kioclient")
 
     if src == "spotify":
-        uri = f"spotify:search:{quote_plus(cleaned)}"
-        # Prefer native Spotify Snap/binary URI launch so it never falls back to browser
-        spotify_bin = shutil.which("spotify")
-        if spotify_bin:
-            subprocess.Popen(
-                [spotify_bin, f"--uri={uri}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
+        resolved = _resolve_spotify_track(cleaned)
+        if resolved is not None:
+            track_uri, label = resolved
+            if _is_spotify_mpris_active() and _open_spotify_uri_via_mpris(track_uri):
+                return f"Playing '{label}' on Spotify."
+            if _launch_spotify_uri(track_uri):
+                return f"Starting '{label}' on Spotify."
+            return "Spotify launcher is not available."
+
+        # Fallback to Spotify search if no track ID could be resolved
+        search_uri = f"spotify:search:{quote_plus(cleaned)}"
+        if _launch_spotify_uri(search_uri, allow_bg_autoplay=False):
+            return (
+                f"Opened Spotify search for '{cleaned}' "
+                "(couldn't resolve a direct track link; set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET for 100% direct playback)."
             )
-            return f"Opened '{cleaned}' in the Spotify desktop app."
-        if opener:
-            cmd = [opener, uri] if opener.endswith("xdg-open") else [opener, "exec", uri]
-            subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            return f"Opened '{cleaned}' in Spotify."
         return "Spotify launcher is not available."
 
     if src in {"local", "vlc", "auto"}:
@@ -631,6 +790,14 @@ def play_music(query: str, source: str = "auto") -> str:
                 return f"Playing local file '{local_match.name}' in {'VLC' if vlc else 'default player'}."
         if src in {"local", "vlc"}:
             return f"No local media file matching '{cleaned}' found in Music, Videos, or Downloads."
+
+    # If Spotify is already open on desktop and source is "auto", play directly inside Spotify
+    if src == "auto" and _is_spotify_mpris_active():
+        resolved = _resolve_spotify_track(cleaned)
+        if resolved is not None:
+            track_uri, label = resolved
+            if _open_spotify_uri_via_mpris(track_uri):
+                return f"Playing '{label}' on Spotify."
 
     # YouTube auto-play (for source="youtube" or source="auto" fallback)
     watch_url = _resolve_youtube_watch_url(cleaned)

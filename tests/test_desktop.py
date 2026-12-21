@@ -167,15 +167,37 @@ def test_play_music_open_in_app_brightness_screenshot_and_fastpath(
     launched: list[list[str]] = []
     monkeypatch.setattr(desktop.subprocess, "Popen", lambda cmd, **_kw: launched.append(cmd))
 
-    # 1. Play song on Spotify app -> uses native spotify binary --uri=spotify:search:...
+    # 1a. Play song on Spotify app (running MPRIS2) -> resolves track URI and calls OpenUri directly
+    mpris_uris: list[str] = []
     monkeypatch.setattr(desktop.shutil, "which", lambda cmd: f"/snap/bin/{cmd}" if cmd == "spotify" else f"/usr/bin/{cmd}")
-    r_sp = try_fastpath_command("Play Bruno Mars - Billionaire on Spotify", cfg)
+    monkeypatch.setattr(
+        desktop,
+        "_resolve_spotify_track",
+        lambda _q: ("spotify:track:2M9ULmQwTaTGmAdXaXpfz5", "Billionaire — Travie McCoy"),
+    )
+    monkeypatch.setattr(desktop, "_is_spotify_mpris_active", lambda: True)
+    monkeypatch.setattr(desktop, "_open_spotify_uri_via_mpris", lambda uri: (mpris_uris.append(uri) or True))
+
+    r_sp = try_fastpath_command("Play, Bruno Mars - Billionaire on Spotify.", cfg)
     assert r_sp is not None and r_sp.tool_name == "play_music"
     assert r_sp.tool_args == {"query": "Bruno Mars - Billionaire", "source": "spotify"}
-    assert launched[-1][0] == "/snap/bin/spotify"
-    assert "spotify:search:Bruno+Mars" in launched[-1][1]
+    assert mpris_uris[-1] == "spotify:track:2M9ULmQwTaTGmAdXaXpfz5"
+    assert "Playing 'Billionaire — Travie McCoy' on Spotify." in r_sp.response
 
-    # 2. Play song (auto -> YouTube resolved watch URL)
+    # 1b. Play on Spotify alternate phrasing ("Play on Spotify ...") & cold-launch fallback
+    monkeypatch.setattr(desktop, "_is_spotify_mpris_active", lambda: False)
+    monkeypatch.setattr(desktop, "_schedule_mpris_autoplay_after_launch", lambda _uri: None)
+    r_sp_cold = try_fastpath_command("Play on Spotify Bruno Mars Billionaire", cfg)
+    assert r_sp_cold is not None and r_sp_cold.tool_name == "play_music"
+    assert launched[-1] == ["/snap/bin/spotify", "--uri=spotify:track:2M9ULmQwTaTGmAdXaXpfz5"]
+
+    # 1c. Fallback to spotify:search only when track resolution returns None
+    monkeypatch.setattr(desktop, "_resolve_spotify_track", lambda _q: None)
+    r_sp_fb = try_fastpath_command("Play obscure unreleased song on Spotify app", cfg)
+    assert r_sp_fb is not None and "spotify:search:obscure+unreleased+song" in launched[-1][1]
+    assert "Opened Spotify search" in r_sp_fb.response
+
+    # 2. Play song (auto when Spotify not active -> YouTube resolved watch URL)
     monkeypatch.setattr(desktop, "_find_local_media_file", lambda _q: None)
     monkeypatch.setattr(
         desktop,
@@ -185,6 +207,17 @@ def test_play_music_open_in_app_brightness_screenshot_and_fastpath(
     r_yt = try_fastpath_command("Play Bruno Mars - Billionaire", cfg)
     assert r_yt is not None and r_yt.tool_name == "play_music"
     assert "8aRor905cCw" in r_yt.response
+
+    # 2b. Play song (auto when Spotify IS active -> plays directly in Spotify via MPRIS2)
+    monkeypatch.setattr(desktop, "_is_spotify_mpris_active", lambda: True)
+    monkeypatch.setattr(
+        desktop,
+        "_resolve_spotify_track",
+        lambda _q: ("spotify:track:2M9ULmQwTaTGmAdXaXpfz5", "Billionaire — Travie McCoy"),
+    )
+    r_auto_sp = try_fastpath_command("Play the song Bruno Mars Billionaire", cfg)
+    assert r_auto_sp is not None and r_auto_sp.tool_name == "play_music"
+    assert "Playing 'Billionaire — Travie McCoy' on Spotify." in r_auto_sp.response
 
     # 3. Generic "Play music" still routes to control_media (not play_music)
     monkeypatch.setattr(desktop, "control_media", lambda act: f"media:{act}")
