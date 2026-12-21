@@ -24,7 +24,7 @@ CLOUD_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "gemini": {
         "name": "Google Gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.5-flash-lite",
         "api_key_env": "GEMINI_API_KEY",
         "signup_url": "https://aistudio.google.com/apikey",
         "note": "Free tier, very smart reasoning, coding & voice typo recovery",

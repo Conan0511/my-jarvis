@@ -9,12 +9,12 @@ keep_alive = "30m"
 max_tokens = 384
 
 [cloud]
-enabled = false
-provider = "custom"
+enabled = true
+provider = "gemini"
 mode = "always"
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-api_key_env = "MYJARVIS_CLOUD_API_KEY"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+model = "gemini-3.5-flash-lite"
+api_key_env = "GEMINI_API_KEY"
 max_tokens = 1024
 fallback_to_local = true
 
