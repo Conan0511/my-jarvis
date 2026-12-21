@@ -182,6 +182,7 @@ class EvalsConfig(BaseModel):
 
 
 class VoiceConfig(BaseModel):
+    default_mode: str = "hold"  # "wake" (hands-free Hey Jarvis) | "hold" (walkie-talkie) | "ptt"
     hold_key: str = "space"
     wake_word: str = "hey_jarvis"
     wake_threshold: float = Field(default=0.5, ge=0.05, le=0.99)

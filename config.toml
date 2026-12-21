@@ -68,6 +68,7 @@ cloud_output_cost_per_1m = 0.60
 learned_instructions_path = "~/.myjarvis/learned_instructions.md"
 
 [voice]
+default_mode = "wake"
 hold_key = "space"
 wake_word = "hey_jarvis"
 wake_threshold = 0.5

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -70,12 +72,17 @@ cloud_app = typer.Typer(
     help="Connect a fast cloud brain (Gemini, Groq, OpenRouter, OpenAI).",
     no_args_is_help=True,
 )
+voice_service_app = typer.Typer(
+    help="Run hands-free 'Hey Jarvis' automatically in the background via systemd --user.",
+    no_args_is_help=True,
+)
 
 app.add_typer(memory_app, name="memory")
 app.add_typer(sessions_app, name="sessions")
 app.add_typer(skills_app, name="skills")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(cloud_app, name="cloud")
+app.add_typer(voice_service_app, name="voice-service")
 
 console = Console()
 
@@ -1145,11 +1152,11 @@ def optimize(
 
 @app.command()
 def voice(
-    mode: str = typer.Option(
-        "hold",
+    mode: str | None = typer.Option(
+        None,
         "--mode",
         "-M",
-        help="Voice mode: 'hold' (long-press key & release), 'ptt' (Enter + VAD), 'wake' (Hey Jarvis), or 'once'.",
+        help="Voice mode: 'wake' (automatic hands-free Hey Jarvis), 'hold' (long-press key & release), 'ptt' (Enter + VAD), or 'once'. Defaults to voice.default_mode in config.toml.",
     ),
     key: str | None = typer.Option(
         None,
@@ -1165,12 +1172,13 @@ def voice(
     no_speak: bool = typer.Option(False, "--no-speak", help="Print replies without TTS audio."),
     config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
 ) -> None:
-    """Start local voice mode (default: hold key to talk, release to process immediately)."""
-    if mode not in {"hold", "wake", "ptt", "once"}:
-        console.print("[red]Invalid --mode.[/red] Choose 'hold', 'ptt', 'wake', or 'once'.")
+    """Start voice mode (hands-free 'Hey Jarvis' wake word or hold-to-talk)."""
+    cfg = load_config(config_path)
+    effective_mode = (mode or cfg.voice.default_mode or "wake").strip().lower()
+    if effective_mode not in {"hold", "wake", "ptt", "once"}:
+        console.print("[red]Invalid --mode.[/red] Choose 'wake', 'hold', 'ptt', or 'once'.")
         raise typer.Exit(code=1)
 
-    cfg = load_config(config_path)
     hold_key = key or cfg.voice.hold_key
     db = _open_db(cfg)
     backends = detect_audio_backends()
@@ -1203,23 +1211,23 @@ def voice(
 
     trigger_hint = (
         f"Hold [bold]{hold_key.upper()}[/bold] while speaking, release when done • [bold]q[/bold] or Ctrl+C to stop"
-        if mode == "hold"
-        else f"Wake phrase: [bold]{cfg.voice.wake_word.replace('_', ' ')}[/bold] • Press [bold]Ctrl+C[/bold] to stop"
+        if effective_mode == "hold"
+        else f"Hands-free wake phrase: [bold]{cfg.voice.wake_word.replace('_', ' ')}[/bold] (local gate, 0 idle API calls) • [bold]Ctrl+C[/bold] to stop"
     )
+    stt_label = getattr(loop.stt, "label", f"faster-whisper ({cfg.voice.whisper_model})")
     console.print(
         Panel(
-            f"Mode: [bold cyan]{mode}[/bold cyan] • {trigger_hint}\n"
+            f"Mode: [bold cyan]{effective_mode}[/bold cyan] • {trigger_hint}\n"
             f"Mic: {backends.recorder or 'none'} • Speaker: {backends.player or 'none'}\n"
-            f"STT: faster-whisper ({cfg.voice.whisper_model}/{cfg.voice.whisper_compute_type}, beam={cfg.voice.whisper_beam_size}) • "
-            f"TTS: {tts.active_backend} (stream={cfg.voice.stream_tts})",
+            f"STT: {stt_label} • TTS: {tts.active_backend} (stream={cfg.voice.stream_tts})",
             title="MyJarvis Voice Mode",
             border_style="cyan",
         )
     )
 
     try:
-        asyncio.run(loop.warmup())
-        if mode == "once":
+        asyncio.run(loop.warmup(mode=effective_mode))
+        if effective_mode == "once":
             turn = asyncio.run(loop.listen_once(require_wake_word=False))
             if turn:
                 console.print()
@@ -1229,12 +1237,12 @@ def voice(
             return
 
         while True:
-            if mode == "hold":
+            if effective_mode == "hold":
                 keep_running, turn = asyncio.run(loop.listen_hold_once(key=hold_key))
                 if not keep_running:
                     console.print("\n[dim]Voice mode stopped.[/dim]")
                     break
-            elif mode == "ptt":
+            elif effective_mode == "ptt":
                 cmd = console.input("\n[dim]Press Enter to talk (or type 'q' to quit)...[/dim] ")
                 if cmd.strip().lower() in {"q", "quit", "exit"}:
                     break
@@ -1493,6 +1501,114 @@ def cloud_disable(
         fallback_to_local=cfg.cloud.fallback_to_local,
     )
     console.print("[green]Cloud brain disabled. MyJarvis is back to 100% local Ollama mode.[/green]")
+
+
+_VOICE_SERVICE_NAME = "myjarvis-voice.service"
+
+
+def _voice_service_unit_path() -> Path:
+    return Path.home() / ".config" / "systemd" / "user" / _VOICE_SERVICE_NAME
+
+
+def _render_voice_service_unit(work_dir: Path, jarvis_bin: Path, config_file: Path | None) -> str:
+    cfg_arg = f' --config "{config_file}"' if config_file else ""
+    return (
+        "[Unit]\n"
+        "Description=MyJarvis Hands-Free Voice Assistant (Hey Jarvis)\n"
+        "After=graphical-session.target pipewire.service pipewire-pulse.service\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f'WorkingDirectory="{work_dir}"\n'
+        f'ExecStart="{jarvis_bin}" voice --mode wake{cfg_arg}\n'
+        "Restart=on-failure\n"
+        "RestartSec=4\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+@voice_service_app.command("install")
+def voice_service_install(
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Install & start hands-free 'Hey Jarvis' as an auto-starting background systemd user service."""
+    if not shutil.which("systemctl"):
+        console.print("[red]systemctl is not available on this system.[/red]")
+        raise typer.Exit(code=1)
+
+    cfg = load_config(config_path)
+    work_dir = (cfg.config_path.parent if cfg.config_path else Path.cwd()).resolve()
+    jarvis_bin = Path(sys.executable).resolve().parent / "jarvis"
+    if not jarvis_bin.is_file():
+        found = shutil.which("jarvis")
+        if not found:
+            console.print("[red]Could not locate the `jarvis` executable.[/red]")
+            raise typer.Exit(code=1)
+        jarvis_bin = Path(found).resolve()
+
+    unit_path = _voice_service_unit_path()
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text(
+        _render_voice_service_unit(work_dir, jarvis_bin, cfg.config_path),
+        encoding="utf-8",
+    )
+
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    res = subprocess.run(
+        ["systemctl", "--user", "enable", "--now", _VOICE_SERVICE_NAME],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        console.print(f"[red]Failed to start service:[/red] {res.stderr.strip()}")
+        raise typer.Exit(code=1)
+
+    console.print(
+        f"[bold green]Installed & started {_VOICE_SERVICE_NAME}![/bold green]\n"
+        f"Unit: [cyan]{unit_path}[/cyan]\n"
+        "Jarvis is now listening hands-free in the background (and will auto-start on login).\n"
+        "Just say [bold]'Hey Jarvis ...'[/bold] anytime! Check logs with: "
+        "[dim]journalctl --user -u myjarvis-voice -f[/dim]"
+    )
+
+
+@voice_service_app.command("status")
+def voice_service_status() -> None:
+    """Check whether the background hands-free voice service is running."""
+    if not shutil.which("systemctl"):
+        console.print("[red]systemctl is not available.[/red]")
+        raise typer.Exit(code=1)
+    res = subprocess.run(
+        ["systemctl", "--user", "status", _VOICE_SERVICE_NAME, "--no-pager"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    console.print(res.stdout or res.stderr or "Service not installed.")
+
+
+@voice_service_app.command("stop")
+def voice_service_stop() -> None:
+    """Temporarily stop the background hands-free voice service."""
+    if not shutil.which("systemctl"):
+        console.print("[red]systemctl is not available.[/red]")
+        raise typer.Exit(code=1)
+    subprocess.run(["systemctl", "--user", "stop", _VOICE_SERVICE_NAME], check=False)
+    console.print("[yellow]Stopped background hands-free Jarvis service.[/yellow]")
+
+
+@voice_service_app.command("uninstall")
+def voice_service_uninstall() -> None:
+    """Stop, disable auto-start, and remove the background voice systemd user service."""
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "disable", "--now", _VOICE_SERVICE_NAME], check=False)
+    unit_path = _voice_service_unit_path()
+    if unit_path.is_file():
+        unit_path.unlink()
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    console.print("[green]Removed background hands-free Jarvis service.[/green]")
 
 
 @app.command("show-config")

@@ -87,6 +87,18 @@ class VoiceAssistantLoop:
         self.recorder = recorder or AudioRecorder(sample_rate=config.voice.sample_rate)
         self.player = player or AudioPlayer()
         self.stt: SpeechToText = stt or build_stt(config)
+        # Dedicated local-only wake gate so continuous ambient listening NEVER burns cloud API quota
+        if stt is not None:
+            self.wake_stt: SpeechToText = stt
+        elif isinstance(self.stt, HybridSTT):
+            self.wake_stt = LocalWhisperSTT(
+                model_name=config.voice.whisper_model,
+                compute_type=config.voice.whisper_compute_type,
+                language=config.voice.whisper_language or None,
+                beam_size=1,
+            )
+        else:
+            self.wake_stt = self.stt
         self.tts: TextToSpeech = tts or LocalTTS(
             piper_voice=config.voice.piper_voice,
             voices_dir=config.voice.resolved_voices_dir(),
@@ -104,12 +116,17 @@ class VoiceAssistantLoop:
             )
         return self._resolved_voice_model
 
-    async def warmup(self) -> None:
-        """Pre-load local STT/LLM when running offline; skip heavy CPU preloads when cloud is active."""
+    async def warmup(self, *, mode: VoiceMode = "hold") -> None:
+        """Pre-load local STT/LLM when needed; skip heavy CPU preloads when cloud handles them."""
         if not self.config.voice.preload_models:
             return
+        if mode == "wake" and isinstance(self.wake_stt, LocalWhisperSTT):
+            self.on_status(
+                f"Pre-loading local wake-word listener ({self.wake_stt.model_name}, 0 cloud calls while idle)..."
+            )
+            self.wake_stt._ensure_model()
         if isinstance(self.stt, HybridSTT):
-            self.on_status(f"STT ready ({self.stt.label}) — instant startup!")
+            self.on_status(f"Command STT ready ({self.stt.label})")
         elif isinstance(self.stt, LocalWhisperSTT):
             self.on_status(
                 f"Pre-loading Whisper STT ({self.config.voice.whisper_model}, beam={self.config.voice.whisper_beam_size})..."
@@ -373,16 +390,25 @@ class VoiceAssistantLoop:
             model_name=str(model_name),
         )
 
-    def _capture_and_transcribe(self, *, wait_for_speech_s: float | None = 8.0) -> str:
-        pcm = self.recorder.record_utterance(
+    def _capture_pcm(self, *, wait_for_speech_s: float | None = 8.0) -> bytes:
+        return self.recorder.record_utterance(
             silence_threshold=self.config.voice.silence_threshold,
             silence_duration_s=self.config.voice.silence_duration_seconds,
             max_record_s=self.config.voice.max_record_seconds,
             wait_for_speech_s=wait_for_speech_s,
         )
+
+    def _capture_and_transcribe(
+        self,
+        *,
+        wait_for_speech_s: float | None = 8.0,
+        stt_backend: SpeechToText | None = None,
+    ) -> str:
+        pcm = self._capture_pcm(wait_for_speech_s=wait_for_speech_s)
         if not pcm:
             return ""
-        return self.stt.transcribe_pcm16(pcm, sample_rate=self.config.voice.sample_rate)
+        engine = stt_backend or self.stt
+        return engine.transcribe_pcm16(pcm, sample_rate=self.config.voice.sample_rate)
 
     async def process_pcm_turn(self, pcm_bytes: bytes) -> VoiceTurnResult | None:
         """Transcribe raw 16kHz mono PCM16 bytes and run one assistant turn."""
@@ -440,30 +466,55 @@ class VoiceAssistantLoop:
         return True, turn
 
     async def listen_once(self, *, require_wake_word: bool = False) -> VoiceTurnResult | None:
-        """Capture one voice utterance (optionally gated by the wake phrase) and respond."""
+        """Capture one voice utterance (optionally gated by local-only wake phrase) and respond."""
         if require_wake_word:
             self.on_status(
-                f"Listening for wake phrase ('{self.config.voice.wake_word.replace('_', ' ')}')..."
+                f"Listening hands-free for '{self.config.voice.wake_word.replace('_', ' ')}'..."
             )
-            heard = self._capture_and_transcribe(wait_for_speech_s=None)
-            if not heard:
+            wake_pcm = self._capture_pcm(wait_for_speech_s=None)
+            if not wake_pcm:
+                return None
+
+            # Stage 1: Free local Whisper checks only for the wake phrase (0 cloud calls for ambient noise)
+            heard_local = self.wake_stt.transcribe_pcm16(
+                wake_pcm, sample_rate=self.config.voice.sample_rate
+            )
+            if not heard_local:
                 return None
 
             triggered, command = extract_wake_command(
-                heard, wake_word=self.config.voice.wake_word
+                heard_local, wake_word=self.config.voice.wake_word
             )
             if not triggered:
-                self.on_status(f"Ignored ambient speech: {heard}")
+                self.on_status(f"Ignored ambient speech: {heard_local}")
                 return None
 
             self.player.play_chime(freq_hz=740.0)
-            if not command:
+            if command:
+                # Stage 2 (single-breath): Re-transcribe the woken clip once with high-accuracy cloud STT
+                if self.stt is not self.wake_stt:
+                    self.on_status("Wake word detected! Refining command with cloud STT...")
+                    refined = self.stt.transcribe_pcm16(
+                        wake_pcm, sample_rate=self.config.voice.sample_rate
+                    )
+                    if refined:
+                        _, refined_cmd = extract_wake_command(
+                            refined, wake_word=self.config.voice.wake_word
+                        )
+                        command = refined_cmd or refined
+            else:
+                # Stage 2 (two-step): Listen for the spoken command and transcribe with high-accuracy STT
                 self.on_status("Wake word detected! Listening for your command...")
-                command = self._capture_and_transcribe(wait_for_speech_s=8.0)
+                command = self._capture_and_transcribe(wait_for_speech_s=8.0, stt_backend=self.stt)
                 if not command:
                     self.on_status("No command heard after wake word.")
                     return None
-            return await self.process_text_turn(command)
+
+            result = await self.process_text_turn(command)
+            # Brief echo guard so the mic doesn't immediately re-trigger on trailing speaker audio
+            if self.speak_replies:
+                time.sleep(0.45)
+            return result
 
         self.on_status("Listening... speak now.")
         self.player.play_chime(freq_hz=660.0)

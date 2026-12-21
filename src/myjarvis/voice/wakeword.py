@@ -9,9 +9,20 @@ def _build_wake_patterns(wake_word: str) -> list[re.Pattern[str]]:
     """Build case-insensitive regex patterns for configured wake phrases."""
     phrase = wake_word.replace("_", " ").replace("-", " ").strip().lower()
     variants = [phrase]
-    # Common friendly variants when wake_word is "hey jarvis"
+    # Common friendly & phonetic Whisper variants when wake_word is "hey jarvis"
     if phrase == "hey jarvis":
-        variants.extend(["ok jarvis", "okay jarvis", "hi jarvis", "jarvis"])
+        variants.extend(
+            [
+                "hey jarvas",
+                "hey jarvus",
+                "ok jarvis",
+                "okay jarvis",
+                "hi jarvis",
+                "jarvis",
+                "jarvas",
+                "jarvus",
+            ]
+        )
     # Match longest phrases first so "hey jarvis" strips fully before "jarvis"
     variants = sorted(set(v for v in variants if v), key=len, reverse=True)
     return [

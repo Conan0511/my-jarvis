@@ -390,5 +390,71 @@ def test_cloud_gemini_stt_and_hybrid_offline_fallback(monkeypatch) -> None:
     assert hybrid.transcribe_pcm16(speech) == "offline transcript"
 
 
+async def test_two_stage_wake_word_uses_local_gate_and_cloud_only_when_triggered(
+    tmp_path: Path,
+) -> None:
+    cfg = JarvisConfig()
+    cfg.tools.allowed_paths = [str(tmp_path)]
+    db = Database(tmp_path / "jarvis.db")
+
+    local_calls: list[int] = []
+    cloud_calls: list[int] = []
+
+    class _LocalWakeGate:
+        def __init__(self, outputs: list[str]) -> None:
+            self._outputs = list(outputs)
+
+        def transcribe_pcm16(self, pcm_bytes: bytes, **_kw) -> str:
+            local_calls.append(len(pcm_bytes))
+            return self._outputs.pop(0) if self._outputs else ""
+
+    class _CloudCommandSTT:
+        def __init__(self, outputs: list[str]) -> None:
+            self._outputs = list(outputs)
+
+        def transcribe_pcm16(self, pcm_bytes: bytes, **_kw) -> str:
+            cloud_calls.append(len(pcm_bytes))
+            return self._outputs.pop(0) if self._outputs else ""
+
+    class _Recorder:
+        def record_utterance(self, **_kw) -> bytes:
+            return _make_pcm_frame(5000)
+
+    class _Player:
+        def play_chime(self, **_kw) -> None:
+            pass
+
+    cloud_stt = _CloudCommandSTT(["Hey Jarvis, play Thinking Out Loud on Spotify"])
+    loop = VoiceAssistantLoop(
+        cfg,
+        db,
+        session_id="two-stage-wake",
+        injected_model=TestModel(call_tools=[], custom_output_text="Right away, sir."),
+        speak_replies=False,
+        recorder=_Recorder(),
+        player=_Player(),
+        stt=cloud_stt,
+        tts=_FakeTTS(),
+    )
+    # Inject separate local wake gate simulating HybridSTT mode
+    loop.wake_stt = _LocalWakeGate(
+        ["just random background chatter", "Hey Jarvas play thinking of loud on spotify"]
+    )
+
+    # Turn 1: ambient noise -> ONLY local gate runs, ZERO cloud STT calls!
+    res1 = await loop.listen_once(require_wake_word=True)
+    assert res1 is None
+    assert len(local_calls) == 1
+    assert len(cloud_calls) == 0
+
+    # Turn 2: wake phrase detected locally -> cloud STT refines the command ONCE!
+    res2 = await loop.listen_once(require_wake_word=True)
+    assert res2 is not None
+    assert len(local_calls) == 2
+    assert len(cloud_calls) == 1
+    assert res2.transcript == "play Thinking Out Loud on Spotify"
+
+
+
 
 
