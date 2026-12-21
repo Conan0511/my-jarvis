@@ -1080,6 +1080,13 @@ def voice(
         voices_dir=cfg.voice.resolved_voices_dir(),
     )
 
+    def _on_transcript(text: str) -> None:
+        console.print(f"\n[bold cyan]you>[/bold cyan] {text}")
+        console.print(f"[bold green]{cfg.agent.name.lower()}>[/bold green] ", end="")
+
+    def _on_delta(delta: str) -> None:
+        console.print(delta, end="", markup=False, highlight=False)
+
     loop = VoiceAssistantLoop(
         cfg,
         db,
@@ -1091,6 +1098,8 @@ def voice(
         speak_replies=not no_speak and cfg.voice.speak_replies,
         tts=tts,
         on_status=lambda msg: console.print(f"[dim]{msg}[/dim]"),
+        on_transcript=_on_transcript,
+        on_text_delta=_on_delta,
     )
 
     trigger_hint = (
@@ -1102,8 +1111,8 @@ def voice(
         Panel(
             f"Mode: [bold cyan]{mode}[/bold cyan] • {trigger_hint}\n"
             f"Mic: {backends.recorder or 'none'} • Speaker: {backends.player or 'none'}\n"
-            f"STT: faster-whisper ({cfg.voice.whisper_model}/{cfg.voice.whisper_compute_type}) • "
-            f"TTS: {tts.active_backend}",
+            f"STT: faster-whisper ({cfg.voice.whisper_model}/{cfg.voice.whisper_compute_type}, beam={cfg.voice.whisper_beam_size}) • "
+            f"TTS: {tts.active_backend} (stream={cfg.voice.stream_tts})",
             title="MyJarvis Voice Mode",
             border_style="cyan",
         )
@@ -1114,9 +1123,10 @@ def voice(
         if mode == "once":
             turn = asyncio.run(loop.listen_once(require_wake_word=False))
             if turn:
-                console.print(f"\n[bold cyan]you>[/bold cyan] {turn.transcript}")
-                console.print(f"[bold green]{cfg.agent.name.lower()}>[/bold green] {turn.response}")
-                console.print(f"[dim]trace #{turn.trace_id} • {turn.latency_ms}ms[/dim]")
+                console.print()
+                console.print(
+                    f"[dim]trace #{turn.trace_id} • {turn.route_target}/{turn.model_name} • {turn.latency_ms}ms[/dim]"
+                )
             return
 
         while True:
@@ -1134,8 +1144,7 @@ def voice(
                 turn = asyncio.run(loop.listen_once(require_wake_word=True))
 
             if turn is not None:
-                console.print(f"\n[bold cyan]you>[/bold cyan] {turn.transcript}")
-                console.print(f"[bold green]{cfg.agent.name.lower()}>[/bold green] {turn.response}")
+                console.print()
                 console.print(
                     f"[dim]trace #{turn.trace_id} • {turn.route_target}/{turn.model_name} • {turn.latency_ms}ms[/dim]"
                 )

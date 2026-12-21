@@ -92,10 +92,13 @@ hold_key = "space"
 # Built-in wake phrase for `--mode wake` ("hey_jarvis")
 wake_word = "hey_jarvis"
 wake_threshold = 0.5
-# CPU-friendly offline Whisper STT model ("base.en" recommended; "tiny.en" faster, "small.en" most accurate)
+# Voice LLM: "auto" automatically picks fast local 1B-1.5B models (e.g. qwen2.5:1.5b) if installed
+llm_model = "auto"
+# CPU-friendly offline Whisper STT model ("base.en" recommended; "tiny.en" fastest)
 whisper_model = "base.en"
 whisper_compute_type = "int8"
 whisper_language = "en"
+whisper_beam_size = 1
 # Local Piper neural voice (falls back to OS spd-say/espeak-ng if not downloaded yet)
 piper_voice = "en_US-lessac-medium"
 voices_dir = "~/.myjarvis/voices"
@@ -103,6 +106,8 @@ sample_rate = 16000
 silence_threshold = 0.015
 silence_duration_seconds = 0.85
 max_record_seconds = 15.0
-max_tokens = 140
+max_tokens = 96
+num_ctx = 1024
+stream_tts = true
 preload_models = true
 speak_replies = true

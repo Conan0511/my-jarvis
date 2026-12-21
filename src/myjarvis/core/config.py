@@ -132,16 +132,21 @@ class VoiceConfig(BaseModel):
     hold_key: str = "space"
     wake_word: str = "hey_jarvis"
     wake_threshold: float = Field(default=0.5, ge=0.05, le=0.99)
+    # "auto" prefers fast 1B-1.5B local models (e.g. qwen2.5:1.5b) if installed in Ollama
+    llm_model: str = "auto"
     whisper_model: str = "base.en"
     whisper_compute_type: str = "int8"
     whisper_language: str = "en"
+    whisper_beam_size: int = Field(default=1, ge=1, le=5)
     piper_voice: str = "en_US-lessac-medium"
     voices_dir: str = "~/.myjarvis/voices"
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
     silence_threshold: float = Field(default=0.015, ge=0.001, le=0.5)
     silence_duration_seconds: float = Field(default=0.85, ge=0.3, le=10.0)
     max_record_seconds: float = Field(default=15.0, ge=2.0, le=120.0)
-    max_tokens: int = Field(default=140, ge=32, le=2048)
+    max_tokens: int = Field(default=96, ge=32, le=2048)
+    num_ctx: int = Field(default=1024, ge=512, le=8192)
+    stream_tts: bool = True
     preload_models: bool = True
     speak_replies: bool = True
 

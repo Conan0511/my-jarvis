@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Protocol
 
 
@@ -66,13 +67,15 @@ class LocalWhisperSTT:
         compute_type: str = "int8",
         device: str = "cpu",
         language: str | None = "en",
-        beam_size: int = 3,
+        beam_size: int = 1,
+        cpu_threads: int | None = None,
     ) -> None:
         self.model_name = model_name
         self.compute_type = compute_type
         self.device = device
         self.language = language
         self.beam_size = beam_size
+        self.cpu_threads = cpu_threads or (os.cpu_count() or 4)
         self._model = None
 
     def _ensure_model(self):
@@ -87,6 +90,7 @@ class LocalWhisperSTT:
                 self.model_name,
                 device=self.device,
                 compute_type=self.compute_type,
+                cpu_threads=self.cpu_threads,
             )
         return self._model
 

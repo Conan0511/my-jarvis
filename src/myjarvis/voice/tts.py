@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import io
+import queue
 import re
 import shutil
 import subprocess
+import threading
 import wave
 from pathlib import Path
 from typing import Protocol
@@ -34,6 +36,75 @@ class TextToSpeech(Protocol):
     def speak(self, text: str) -> None:
         """Speak text aloud locally."""
         ...
+
+
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+class SentenceStreamSplitter:
+    """Incrementally splits streamed LLM text deltas into speakable sentences."""
+
+    def __init__(self, *, min_chars: int = 18) -> None:
+        self.min_chars = min_chars
+        self._buf = ""
+
+    def push(self, delta: str) -> list[str]:
+        if not delta:
+            return []
+        self._buf += delta
+        ready: list[str] = []
+
+        while True:
+            match = _SENTENCE_BOUNDARY_RE.search(self._buf)
+            if not match:
+                break
+            candidate = self._buf[: match.start()].strip()
+            remainder = self._buf[match.end() :]
+            if len(candidate) < self.min_chars:
+                # Wait for more text so abbreviations like "Dr." or "1." aren't spoken alone
+                break
+            ready.append(candidate)
+            self._buf = remainder
+
+        return ready
+
+    def flush(self) -> str | None:
+        leftover = self._buf.strip()
+        self._buf = ""
+        return leftover or None
+
+
+class SpeechQueue:
+    """Speaks sentences sequentially on a background thread while the LLM keeps streaming."""
+
+    def __init__(self, tts: TextToSpeech) -> None:
+        self._tts = tts
+        self._q: queue.Queue[str | None] = queue.Queue()
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._closed = False
+        self._thread.start()
+
+    def _worker(self) -> None:
+        while True:
+            item = self._q.get()
+            try:
+                if item is None:
+                    return
+                self._tts.speak(item)
+            except Exception:
+                pass
+            finally:
+                self._q.task_done()
+
+    def enqueue(self, text: str) -> None:
+        if not self._closed and text.strip():
+            self._q.put(text)
+
+    def finish_and_wait(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._q.put(None)
+        self._thread.join()
 
 
 def piper_voice_paths(voices_dir: Path, voice_name: str) -> tuple[Path, Path]:

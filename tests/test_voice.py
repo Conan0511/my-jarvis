@@ -29,7 +29,7 @@ from myjarvis.voice.audio import (
 from myjarvis.voice.hold import parse_kitty_key_event, resolve_hold_key
 from myjarvis.voice.loop import VoiceAssistantLoop
 from myjarvis.voice.stt import normalize_pcm16_to_float32
-from myjarvis.voice.tts import clean_text_for_speech
+from myjarvis.voice.tts import SentenceStreamSplitter, SpeechQueue, clean_text_for_speech
 from myjarvis.voice.wakeword import extract_wake_command
 
 
@@ -277,5 +277,58 @@ def test_audio_normalization_and_pw_record_raw_regression(monkeypatch) -> None:
     assert "--raw" in captured_cmd
     assert "--format" in captured_cmd
     assert "s16" in captured_cmd
+
+
+def test_sentence_stream_splitter_and_speech_queue() -> None:
+    splitter = SentenceStreamSplitter(min_chars=12)
+    emitted: list[str] = []
+    for chunk in [
+        "Hello Conan, ",
+        "systems are online. ",
+        "How can I help ",
+        "you today? ",
+        "Ready whenever you are.",
+    ]:
+        emitted.extend(splitter.push(chunk))
+    leftover = splitter.flush()
+    if leftover:
+        emitted.append(leftover)
+
+    assert emitted == [
+        "Hello Conan, systems are online.",
+        "How can I help you today?",
+        "Ready whenever you are.",
+    ]
+
+    tts = _FakeTTS()
+    sq = SpeechQueue(tts)
+    for sentence in emitted:
+        sq.enqueue(sentence)
+    sq.finish_and_wait()
+    assert tts.spoken == emitted
+
+
+async def test_resolve_voice_model_prefers_fast_local_model(monkeypatch) -> None:
+    from myjarvis.core.router import LocalHealthStatus, ModelRouter
+
+    cfg = JarvisConfig()
+    cfg.local.model = "qwen2.5:3b"
+    cfg.voice.llm_model = "auto"
+    router = ModelRouter(cfg)
+
+    async def fake_health(timeout: float = 2.0) -> LocalHealthStatus:
+        del timeout
+        return LocalHealthStatus(
+            reachable=True,
+            base_url=cfg.local.base_url,
+            configured_model="qwen2.5:3b",
+            available_models=["qwen2.5:3b", "qwen2.5:1.5b", "nomic-embed-text:latest"],
+            model_installed=True,
+        )
+
+    monkeypatch.setattr(router, "check_local_health", fake_health)
+    assert await router.resolve_voice_model_name() == "qwen2.5:1.5b"
+    assert await router.resolve_voice_model_name("custom:7b") == "custom:7b"
+
 
 

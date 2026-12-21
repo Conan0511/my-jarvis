@@ -44,6 +44,7 @@ class ModelRouter:
         model_override: str | None = None,
         *,
         max_tokens: int | None = None,
+        num_ctx: int | None = None,
     ) -> OpenAIChatModel:
         model_name = model_override or self.config.local.model
         provider = OpenAIProvider(
@@ -51,7 +52,10 @@ class ModelRouter:
             api_key=self.config.local.api_key or "ollama",
         )
         token_cap = max_tokens if max_tokens is not None else self.config.local.max_tokens
-        settings = OpenAIChatModelSettings(max_tokens=token_cap)
+        settings_kwargs: dict = {"max_tokens": token_cap}
+        if num_ctx is not None:
+            settings_kwargs["extra_body"] = {"options": {"num_ctx": num_ctx}}
+        settings = OpenAIChatModelSettings(**settings_kwargs)
         return OpenAIChatModel(model_name, provider=provider, settings=settings)
 
     def build_cloud_model(
@@ -82,6 +86,7 @@ class ModelRouter:
         force_local: bool = False,
         model_override: str | None = None,
         max_tokens: int | None = None,
+        num_ctx: int | None = None,
     ) -> RouteDecision:
         if force_cloud and force_local:
             raise ValueError("Cannot specify both force_cloud and force_local.")
@@ -120,7 +125,9 @@ class ModelRouter:
                 model=model,
             )
 
-        model = self.build_local_model(model_override, max_tokens=max_tokens)
+        model = self.build_local_model(
+            model_override, max_tokens=max_tokens, num_ctx=num_ctx
+        )
         return RouteDecision(
             target="local",
             model_name=model_override or self.config.local.model,
@@ -128,6 +135,31 @@ class ModelRouter:
             reason="local-first default",
             model=model,
         )
+
+    FAST_VOICE_MODEL_CANDIDATES: tuple[str, ...] = (
+        "qwen2.5:1.5b",
+        "llama3.2:1b",
+        "qwen3:1.7b",
+        "gemma3:1b",
+        "qwen2.5:0.5b",
+        "gemma2:2b",
+    )
+
+    async def resolve_voice_model_name(self, explicit_override: str | None = None) -> str:
+        """Pick the fastest available local LLM for voice turns when voice.llm_model='auto'."""
+        if explicit_override:
+            return explicit_override
+        configured = self.config.voice.llm_model.strip()
+        if configured and configured.lower() != "auto":
+            return configured
+
+        status = await self.check_local_health(timeout=2.0)
+        if status.reachable and status.available_models:
+            installed_set = set(status.available_models)
+            for candidate in self.FAST_VOICE_MODEL_CANDIDATES:
+                if candidate in installed_set:
+                    return candidate
+        return self.config.local.model
 
     async def warmup_local_model(
         self,

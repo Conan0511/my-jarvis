@@ -134,6 +134,7 @@ def create_app(
         model_name=config.voice.whisper_model,
         compute_type=config.voice.whisper_compute_type,
         language=config.voice.whisper_language or None,
+        beam_size=config.voice.whisper_beam_size,
     )
 
     @asynccontextmanager

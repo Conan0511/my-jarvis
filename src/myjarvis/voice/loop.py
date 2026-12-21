@@ -27,7 +27,12 @@ from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 from myjarvis.voice.audio import AudioPlayer, AudioRecorder
 from myjarvis.voice.hold import wait_for_hold_and_release
 from myjarvis.voice.stt import LocalWhisperSTT, SpeechToText
-from myjarvis.voice.tts import LocalTTS, TextToSpeech
+from myjarvis.voice.tts import (
+    LocalTTS,
+    SentenceStreamSplitter,
+    SpeechQueue,
+    TextToSpeech,
+)
 from myjarvis.voice.wakeword import extract_wake_command
 
 VoiceMode = Literal["hold", "wake", "ptt", "once"]
@@ -63,6 +68,8 @@ class VoiceAssistantLoop:
         stt: SpeechToText | None = None,
         tts: TextToSpeech | None = None,
         on_status: Callable[[str], None] | None = None,
+        on_transcript: Callable[[str], None] | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -81,6 +88,7 @@ class VoiceAssistantLoop:
             model_name=config.voice.whisper_model,
             compute_type=config.voice.whisper_compute_type,
             language=config.voice.whisper_language or None,
+            beam_size=config.voice.whisper_beam_size,
         )
         self.tts: TextToSpeech = tts or LocalTTS(
             piper_voice=config.voice.piper_voice,
@@ -88,23 +96,39 @@ class VoiceAssistantLoop:
             player=self.player,
         )
         self.on_status = on_status or (lambda _msg: None)
+        self.on_transcript = on_transcript
+        self.on_text_delta = on_text_delta
+        self._resolved_voice_model: str | None = None
+
+    async def _get_voice_model_name(self) -> str:
+        if self._resolved_voice_model is None:
+            self._resolved_voice_model = await ModelRouter(self.config).resolve_voice_model_name(
+                self.model_override
+            )
+        return self._resolved_voice_model
 
     async def warmup(self) -> None:
-        """Pre-load Whisper STT and keep Ollama warm in RAM so the first voice turn is fast."""
+        """Pre-load Whisper STT and keep the fast voice LLM warm in RAM."""
         if not self.config.voice.preload_models:
             return
         if isinstance(self.stt, LocalWhisperSTT):
-            self.on_status(f"Pre-loading Whisper STT ({self.config.voice.whisper_model})...")
+            self.on_status(
+                f"Pre-loading Whisper STT ({self.config.voice.whisper_model}, beam={self.config.voice.whisper_beam_size})..."
+            )
             self.stt._ensure_model()
         if self.injected_model is None and not self.force_cloud:
-            self.on_status(f"Warming local LLM ({self.model_override or self.config.local.model})...")
-            await ModelRouter(self.config).warmup_local_model(self.model_override)
+            voice_model = await self._get_voice_model_name()
+            self.on_status(f"Warming local voice LLM ({voice_model})...")
+            await ModelRouter(self.config).warmup_local_model(voice_model)
 
     async def process_text_turn(self, transcript: str) -> VoiceTurnResult:
-        """Send a transcribed voice utterance through MyJarvis, persist history/traces, and speak."""
+        """Stream a voice turn through MyJarvis with sentence-by-sentence TTS."""
         cleaned = transcript.strip()
         if not cleaned:
             raise ValueError("Empty voice transcript.")
+
+        if self.on_transcript is not None:
+            self.on_transcript(cleaned)
 
         sessions = SessionStore(self.db)
         full_history = sessions.load_messages(self.session_id)
@@ -120,12 +144,18 @@ class VoiceAssistantLoop:
                 self.injected_model, "model_name", "test-model"
             )
         else:
+            effective_override = (
+                self.model_override
+                if self.force_cloud
+                else await self._get_voice_model_name()
+            )
             decision = ModelRouter(self.config).decide(
                 cleaned,
                 force_cloud=self.force_cloud,
                 force_local=self.force_local,
-                model_override=self.model_override,
+                model_override=effective_override,
                 max_tokens=self.config.voice.max_tokens,
+                num_ctx=self.config.voice.num_ctx,
             )
             chosen_model = decision.model
             route_target = decision.target
@@ -156,20 +186,42 @@ class VoiceAssistantLoop:
         )
         mcp_toolsets = MCPManager(self.config).build_toolsets() if tool_groups else []
 
-        started = time.perf_counter()
-        result = await agent.run(
-            cleaned,
-            deps=deps,
-            message_history=prompt_history,
-            usage_limits=build_usage_limits(self.config),
-            toolsets=mcp_toolsets or None,
-        )
-        latency_ms = int((time.perf_counter() - started) * 1000)
+        use_stream_tts = self.speak_replies and self.config.voice.stream_tts
+        splitter = SentenceStreamSplitter() if use_stream_tts else None
+        speech_q = SpeechQueue(self.tts) if use_stream_tts else None
 
-        response_text = result.output
-        new_messages = list(result.new_messages())
+        started = time.perf_counter()
+        collected: list[str] = []
+        try:
+            async with agent.run_stream(
+                cleaned,
+                deps=deps,
+                message_history=prompt_history,
+                usage_limits=build_usage_limits(self.config),
+                toolsets=mcp_toolsets or None,
+            ) as result:
+                async for delta in result.stream_text(delta=True):
+                    collected.append(delta)
+                    if self.on_text_delta is not None:
+                        self.on_text_delta(delta)
+                    if splitter is not None and speech_q is not None:
+                        for sentence in splitter.push(delta):
+                            speech_q.enqueue(sentence)
+
+                if splitter is not None and speech_q is not None:
+                    leftover = splitter.flush()
+                    if leftover:
+                        speech_q.enqueue(leftover)
+
+                new_messages = list(result.new_messages())
+                usage = result.usage
+        finally:
+            if speech_q is not None:
+                speech_q.finish_and_wait()
+
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        response_text = "".join(collected)
         all_messages = [*full_history, *new_messages]
-        usage = result.usage
 
         sessions.save_messages(self.session_id, all_messages)
         trace_id = TraceLogger(self.db).log_run(
@@ -184,7 +236,7 @@ class VoiceAssistantLoop:
             output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
         )
 
-        if self.speak_replies:
+        if self.speak_replies and not use_stream_tts:
             self.on_status("Speaking reply...")
             self.tts.speak(response_text)
 
