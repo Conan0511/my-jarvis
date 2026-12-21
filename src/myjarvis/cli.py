@@ -1518,7 +1518,8 @@ def _render_voice_service_unit(work_dir: Path, jarvis_bin: Path, config_file: Pa
         "After=graphical-session.target pipewire.service pipewire-pulse.service\n\n"
         "[Service]\n"
         "Type=simple\n"
-        f'WorkingDirectory="{work_dir}"\n'
+        f"WorkingDirectory={work_dir}\n"
+        "Environment=PYTHONUNBUFFERED=1\n"
         f'ExecStart="{jarvis_bin}" voice --mode wake{cfg_arg}\n'
         "Restart=on-failure\n"
         "RestartSec=4\n\n"
@@ -1538,13 +1539,16 @@ def voice_service_install(
 
     cfg = load_config(config_path)
     work_dir = (cfg.config_path.parent if cfg.config_path else Path.cwd()).resolve()
-    jarvis_bin = Path(sys.executable).resolve().parent / "jarvis"
+    # Keep symlinked venv path (do NOT resolve sys.executable to /usr/bin/python3)
+    jarvis_bin = Path(sys.executable).parent / "jarvis"
     if not jarvis_bin.is_file():
         found = shutil.which("jarvis")
         if not found:
             console.print("[red]Could not locate the `jarvis` executable.[/red]")
             raise typer.Exit(code=1)
-        jarvis_bin = Path(found).resolve()
+        jarvis_bin = Path(found).absolute()
+    else:
+        jarvis_bin = jarvis_bin.absolute()
 
     unit_path = _voice_service_unit_path()
     unit_path.parent.mkdir(parents=True, exist_ok=True)

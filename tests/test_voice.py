@@ -455,6 +455,17 @@ async def test_two_stage_wake_word_uses_local_gate_and_cloud_only_when_triggered
     assert res2.transcript == "play Thinking Out Loud on Spotify"
 
 
+def test_voice_service_unit_handles_spaces_in_working_directory() -> None:
+    from myjarvis.cli import _render_voice_service_unit
+
+    wd = Path("/home/user/Coding Projects/my-jarvis")
+    unit = _render_voice_service_unit(wd, wd / ".venv/bin/jarvis", wd / "config.toml")
+    assert "WorkingDirectory=/home/user/Coding Projects/my-jarvis\n" in unit
+    assert 'WorkingDirectory="' not in unit
+    assert 'ExecStart="/home/user/Coding Projects/my-jarvis/.venv/bin/jarvis" voice --mode wake' in unit
+
+
+
 
 
 
