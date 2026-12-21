@@ -274,3 +274,34 @@ def test_play_music_open_in_app_brightness_screenshot_and_fastpath(
     assert r_lk is not None and r_lk.tool_name == "lock_screen"
 
 
+def test_respectful_persona_and_fastpath_polishing() -> None:
+    from myjarvis.agents.assistant import build_persona_instructions
+    from myjarvis.tools.fastpath import polish_fastpath_reply
+
+    cfg = JarvisConfig()
+    voice_prompt = build_persona_instructions(cfg, voice_mode=True, has_tools=False)
+    assert "respect" in voice_prompt.lower()
+    assert "sir" in voice_prompt.lower()
+
+    assert polish_fastpath_reply("play_music", "Playing 'Billionaire' on Spotify.", cfg).startswith(
+        "Right away, sir."
+    )
+    assert polish_fastpath_reply("control_volume", "Volume set to 50%.", cfg).startswith(
+        "Certainly, sir."
+    )
+    assert polish_fastpath_reply("open_application", "Could not find app.", cfg).startswith(
+        "My apologies, sir."
+    )
+    assert polish_fastpath_reply("get_system_status", "Battery: 98%", cfg).startswith(
+        "Here you are, sir:"
+    )
+
+    cfg.agent.user_title = ""
+    assert polish_fastpath_reply("control_volume", "Volume set to 50%.", cfg) == (
+        "Certainly. Volume set to 50%."
+    )
+    cfg.agent.persona_tone = "concise"
+    assert polish_fastpath_reply("control_volume", "Volume set to 50%.", cfg) == "Volume set to 50%."
+
+
+

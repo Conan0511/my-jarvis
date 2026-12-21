@@ -24,7 +24,7 @@ from myjarvis.mcp.manager import MCPManager
 from myjarvis.memory.db import Database
 from myjarvis.memory.store import SessionStore
 from myjarvis.skills.catalog import SkillCatalog
-from myjarvis.tools.fastpath import try_fastpath_command
+from myjarvis.tools.fastpath import polish_fastpath_reply, try_fastpath_command
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 from myjarvis.voice.audio import AudioPlayer, AudioRecorder
 from myjarvis.voice.hold import wait_for_hold_and_release
@@ -151,11 +151,12 @@ class VoiceAssistantLoop:
             fp = try_fastpath_command(cleaned, self.config)
             if fp is not None:
                 latency_ms = max(1, int((time.perf_counter() - t_fp) * 1000))
+                reply_text = polish_fastpath_reply(fp.tool_name, fp.response, self.config)
                 if self.on_text_delta is not None:
-                    self.on_text_delta(fp.response)
+                    self.on_text_delta(reply_text)
                 fp_msgs = [
                     ModelRequest(parts=[UserPromptPart(content=cleaned)]),
-                    ModelResponse(parts=[TextPart(content=fp.response)]),
+                    ModelResponse(parts=[TextPart(content=reply_text)]),
                 ]
                 sessions.save_messages(self.session_id, [*full_history, *fp_msgs])
                 trace_id = TraceLogger(self.db).log_run(
@@ -163,17 +164,17 @@ class VoiceAssistantLoop:
                     route_target="local",
                     model_name="fastpath",
                     prompt=cleaned,
-                    response=fp.response,
+                    response=reply_text,
                     tool_calls=[{"tool": fp.tool_name, "args": fp.tool_args}],
                     latency_ms=latency_ms,
                     input_tokens=0,
                     output_tokens=0,
                 )
                 if self.speak_replies:
-                    self.tts.speak(fp.response)
+                    self.tts.speak(reply_text)
                 return VoiceTurnResult(
                     transcript=cleaned,
-                    response=fp.response,
+                    response=reply_text,
                     trace_id=trace_id,
                     latency_ms=latency_ms,
                     route_target="local",

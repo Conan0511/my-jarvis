@@ -20,6 +20,8 @@ fallback_to_local = true
 
 [agent]
 name = "Jarvis"
+persona_tone = "respectful"
+user_title = "sir"
 max_tool_steps = 8
 cloud_escalation_chars = 6000
 tool_mode = "auto"

@@ -77,6 +77,8 @@ class CloudModelConfig(BaseModel):
 
 class AgentConfig(BaseModel):
     name: str = "Jarvis"
+    persona_tone: str = "respectful"  # "respectful" | "warm" | "concise"
+    user_title: str = "sir"
     max_tool_steps: int = Field(default=8, ge=1, le=50)
     cloud_escalation_chars: int = Field(default=6000, ge=100)
     tool_mode: str = "auto"  # "auto" | "all" | "none"

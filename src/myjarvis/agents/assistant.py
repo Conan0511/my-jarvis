@@ -213,6 +213,52 @@ def build_usage_limits(config: JarvisConfig) -> UsageLimits:
     )
 
 
+def build_persona_instructions(config: JarvisConfig, *, voice_mode: bool, has_tools: bool) -> str:
+    """Build respectful, courteous system instructions tailored to voice or text mode."""
+    name = config.agent.name
+    tone = (config.agent.persona_tone or "respectful").strip().lower()
+    title = (config.agent.user_title or "").strip()
+    title_clause = (
+        f"Address the user respectfully as '{title}' naturally when appropriate (without overusing it). "
+        if title
+        else "Address the user with genuine courtesy and respect. "
+    )
+
+    if tone == "respectful":
+        manner = (
+            "Always speak with warmth, grace, humility, and sincere respect—like a refined, attentive "
+            "personal assistant. "
+            + title_clause
+            + "Acknowledge requests politely (e.g., 'Certainly', 'Of course', 'Right away'), "
+            "never sound blunt, curt, dismissive, or lecturing, and apologize politely if something cannot be done."
+        )
+    elif tone == "warm":
+        manner = (
+            "Be friendly, polite, and encouraging. "
+            + title_clause
+        )
+    else:
+        manner = "Be clear, polite, and concise."
+
+    if voice_mode and not has_tools:
+        return (
+            f"You are {name}, a personal voice assistant. {manner} "
+            "Reply in 1 to 3 short, natural spoken sentences without Markdown formatting."
+        )
+    if voice_mode:
+        return (
+            f"You are {name}, a personal voice assistant. {manner} "
+            "Call the required tool directly without preamble, then confirm politely in 1 to 2 short spoken sentences without Markdown."
+        )
+    if not has_tools:
+        return f"You are {name}, a personal AI assistant. {manner}"
+    return (
+        f"You are {name}, a personal AI assistant. {manner}\n"
+        "- Call the required tool directly without preamble, then report the result politely and clearly.\n"
+        "- Never invent file contents or command output; respect safety boundaries."
+    )
+
+
 def create_assistant(
     config: JarvisConfig,
     *,
@@ -233,26 +279,11 @@ def create_assistant(
         active_groups.discard("desktop")
         active_groups.update(DESKTOP_MICRO_GROUPS)
 
-    if voice_mode and not active_groups:
-        base_instructions = (
-            f"You are {config.agent.name}, a fast local voice assistant. "
-            "Reply in 1 to 3 short, natural spoken sentences without Markdown formatting."
-        )
-    elif voice_mode:
-        base_instructions = (
-            f"You are {config.agent.name}, a fast local voice assistant. "
-            "Call the required tool directly in one step without preamble, then confirm briefly in 1 short spoken sentence."
-        )
-    elif not active_groups:
-        base_instructions = (
-            f"You are {config.agent.name}, a concise, helpful local-first personal AI assistant."
-        )
-    else:
-        base_instructions = (
-            f"You are {config.agent.name}, a concise, local-first personal AI assistant.\n"
-            "- Call the required tool directly without preamble, then report the result concisely.\n"
-            "- Never invent file contents or command output; respect safety boundaries."
-        )
+    base_instructions = build_persona_instructions(
+        config,
+        voice_mode=voice_mode,
+        has_tools=bool(active_groups),
+    )
 
     agent: Agent[AgentDeps, str] = Agent(
         model=model,

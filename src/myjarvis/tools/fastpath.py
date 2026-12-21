@@ -147,6 +147,45 @@ class FastPathResult:
     response: str
 
 
+_ERROR_PREFIXES = (
+    "could not",
+    "no ",
+    "blocked",
+    "access denied",
+    "unknown ",
+    "please ",
+    "screenshot failed",
+    "media control failed",
+    "nothing is currently",
+    "path not found",
+    "folder not found",
+)
+
+
+def polish_fastpath_reply(tool_name: str, raw_response: str, config: JarvisConfig) -> str:
+    """Apply Jarvis's respectful persona framing to instant fast-path tool replies."""
+    text = raw_response.strip()
+    if not text:
+        return text
+    tone = (config.agent.persona_tone or "respectful").strip().lower()
+    if tone != "respectful":
+        return text
+
+    title = (config.agent.user_title or "").strip()
+    addr = f", {title}" if title else ""
+    low = text.lower()
+
+    if low.startswith(_ERROR_PREFIXES):
+        return f"My apologies{addr}. {text}"
+    if tool_name in {"get_system_status", "find_local_files"}:
+        return f"Here you are{addr}:\n{text}"
+    if tool_name == "get_now_playing":
+        return f"Of course{addr}. {text}"
+    if tool_name in {"play_music", "open_application", "open_url", "open_in_app", "search_in_browser"}:
+        return f"Right away{addr}. {text}"
+    return f"Certainly{addr}. {text}"
+
+
 def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | None:
     """
     Attempt to execute a clear, direct desktop command without invoking the LLM.
