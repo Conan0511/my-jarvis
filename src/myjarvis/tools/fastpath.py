@@ -15,7 +15,7 @@ from myjarvis.tools import desktop
 
 # Compound/reasoning connectors that indicate the user wants full LLM reasoning, not just a single OS action
 _COMPOUND_RE = re.compile(
-    r"\b(and then|after that|explain|why|summarize|write|create|code|compare|analyze|summarize|tell me why)\b",
+    r"\b(and then|after that|explain|why|summarize|write|create|write code|generate code|compare|analyze|tell me why)\b",
     re.IGNORECASE,
 )
 
@@ -61,6 +61,55 @@ _STATUS_RE = re.compile(
 _MEDIA_RE = re.compile(
     r"^(?:please\s+)?(pause|play|resume|stop|next|previous|prev)"
     r"(?:\s+(?:the\s+)?(?:music|song|track|video|media))?[.!?]*$",
+    re.IGNORECASE,
+)
+
+_PLAY_SONG_RE = re.compile(
+    r"^play\s+(.+?)(?:\s+(?:on|in|with|via)\s+(spotify|youtube|vlc|local))?[.!?]*$",
+    re.IGNORECASE,
+)
+
+_NOW_PLAYING_RE = re.compile(
+    r"^(?:what(?:'s| is)\s+(?:currently\s+)?playing|what\s+song\s+is\s+(?:this|playing)|now\s+playing)[.!?]*$",
+    re.IGNORECASE,
+)
+
+_OPEN_IN_APP_RE = re.compile(
+    r"^(?:open|launch)\s+(?:the\s+|my\s+)?(.+?)\s+(?:in|with|using)\s+(?:the\s+|my\s+)?([a-z0-9 ._+-]{2,28}?)(?:\s+app)?[.!?]*$",
+    re.IGNORECASE,
+)
+
+_OPEN_TERM_IN_RE = re.compile(
+    r"^open\s+(?:a\s+)?(?:terminal|konsole)\s+(?:in|at)\s+(?:my\s+|the\s+)?(.+?)[.!?]*$",
+    re.IGNORECASE,
+)
+
+_BROWSER_SEARCH_RE = re.compile(
+    r"^(?:search\s+(google|youtube|github|wikipedia|reddit|duckduckgo)\s+(?:for\s+)?(.+?)|"
+    r"(google|youtube)\s+(.+?))[.!?]*$",
+    re.IGNORECASE,
+)
+
+_SET_BRIGHT_RE = re.compile(
+    r"^(?:set|change|turn)?\s*(?:the\s+)?(?:screen\s+)?brightness\s*(?:to|at)?\s*(\d{1,3})\s*%?(?:\s*percent)?[.!?]*$",
+    re.IGNORECASE,
+)
+
+_BRIGHT_STEP_RE = re.compile(
+    r"^(?:(?:turn\s+(?:the\s+)?(?:screen\s+)?brightness\s+(up|down))|"
+    r"(?:brightness\s+(up|down))|"
+    r"(?:(increase|raise|lower|decrease)\s+(?:the\s+)?(?:screen\s+)?brightness)|"
+    r"(?:(check|show|get|what(?:'s| is)\s+(?:my\s+)?)(?:screen\s+)?brightness))(?:\s+by\s+(\d{1,2})\s*%?)?[.!?]*$",
+    re.IGNORECASE,
+)
+
+_SCREENSHOT_RE = re.compile(
+    r"^(?:take|capture)\s+(?:a\s+)?screenshot[.!?]*$",
+    re.IGNORECASE,
+)
+
+_LOCK_RE = re.compile(
+    r"^lock\s+(?:my\s+|the\s+)?(?:screen|laptop|computer|pc|session)[.!?]*$",
     re.IGNORECASE,
 )
 
@@ -143,7 +192,13 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
             response=desktop.get_system_status(),
         )
 
-    # 3. Media controls (play/pause/next/previous/stop)
+    # 3. Media controls (generic play/pause/next/previous/stop + play specific song + now playing)
+    if _NOW_PLAYING_RE.match(text):
+        return FastPathResult(
+            tool_name="get_now_playing",
+            tool_args={},
+            response=desktop.get_now_playing(),
+        )
     if m := _MEDIA_RE.match(text):
         raw_act = m.group(1).lower()
         action = "play" if raw_act == "resume" else raw_act
@@ -151,6 +206,51 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
             tool_name="control_media",
             tool_args={"action": action},
             response=desktop.control_media(action),
+        )
+    if m := _PLAY_SONG_RE.match(text):
+        song_query = m.group(1).strip()
+        source = (m.group(2) or "auto").lower()
+        return FastPathResult(
+            tool_name="play_music",
+            tool_args={"query": song_query, "source": source},
+            response=desktop.play_music(song_query, source=source),
+        )
+
+    # 3b. Brightness, screenshot, lock screen
+    if m := _SET_BRIGHT_RE.match(text):
+        lvl = int(m.group(1))
+        return FastPathResult(
+            tool_name="control_brightness",
+            tool_args={"action": "set", "level": lvl},
+            response=desktop.control_brightness("set", level=lvl),
+        )
+    if m := _BRIGHT_STEP_RE.match(text):
+        direction = m.group(1) or m.group(2) or m.group(3)
+        check_hit = m.group(4)
+        step = int(m.group(5)) if m.group(5) else 10
+        if check_hit:
+            return FastPathResult(
+                tool_name="control_brightness",
+                tool_args={"action": "get"},
+                response=desktop.control_brightness("get"),
+            )
+        act = "up" if (direction or "").lower() in {"up", "increase", "raise"} else "down"
+        return FastPathResult(
+            tool_name="control_brightness",
+            tool_args={"action": act, "level": step},
+            response=desktop.control_brightness(act, level=step),
+        )
+    if _SCREENSHOT_RE.match(text):
+        return FastPathResult(
+            tool_name="take_screenshot",
+            tool_args={},
+            response=desktop.take_screenshot(),
+        )
+    if _LOCK_RE.match(text):
+        return FastPathResult(
+            tool_name="lock_screen",
+            tool_args={},
+            response=desktop.lock_screen(),
         )
 
     # 4. Notifications & clipboard
@@ -175,7 +275,35 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
             response=desktop.manage_clipboard("write", text=clip_text),
         )
 
-    # 5. Open website shortcut / URL OR installed desktop app
+    # 4b. Browser search ("Search YouTube for ...", "Google ...")
+    if m := _BROWSER_SEARCH_RE.match(text):
+        engine = (m.group(1) or m.group(3) or "google").lower()
+        query = (m.group(2) or m.group(4) or "").strip()
+        if query:
+            return FastPathResult(
+                tool_name="search_in_browser",
+                tool_args={"query": query, "engine": engine},
+                response=desktop.search_in_browser(query, engine=engine),
+            )
+
+    # 5a. Open a folder/file in a specific app ("Open my-jarvis in VS Code", "Open terminal in Downloads")
+    if m := _OPEN_TERM_IN_RE.match(text):
+        folder_target = m.group(1).strip()
+        return FastPathResult(
+            tool_name="open_in_app",
+            tool_args={"app_name": "konsole", "target_path": folder_target},
+            response=desktop.open_in_app("konsole", folder_target),
+        )
+    if m := _OPEN_IN_APP_RE.match(text):
+        target_path = m.group(1).strip()
+        app_name = m.group(2).strip()
+        return FastPathResult(
+            tool_name="open_in_app",
+            tool_args={"app_name": app_name, "target_path": target_path},
+            response=desktop.open_in_app(app_name, target_path),
+        )
+
+    # 5b. Open website shortcut / URL OR installed desktop app
     if m := _OPEN_APP_RE.match(text):
         target = m.group(1).strip()
         kind_hint = (m.group(2) or "").lower()

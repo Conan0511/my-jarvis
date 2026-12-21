@@ -36,11 +36,10 @@ A **local-first personal AI agent** built with **Python 3.12+**, **PydanticAI**,
 - **Four Voice Modes:** `--mode hold` (default walkie-talkie), `--mode ptt`, `--mode wake`, and `--mode once`, plus `jarvis speak "..."` and `jarvis digest --fresh --speak`.
 
 ### Phase 7 — Safe Linux / Wayland / KDE Laptop Control Tools
-- **System Status:** Ask *"How much battery, RAM, or disk space do I have?"* (`get_system_status`).
-- **Apps & Websites:** Ask *"Open Firefox"*, *"Open VS Code"*, *"Open YouTube"*, or *"Open Calculator"* (`open_application`, `open_url` via `gtk-launch` / `xdg-open`).
-- **Volume & Media:** Ask *"Set volume to 60%"*, *"Mute"*, or *"Pause music"* (`control_volume` via PipeWire `wpctl`, `control_media` via MPRIS2 D-Bus / `playerctl`).
-- **Home File Finder, Clipboard & Notifications:** Safely search/open files across `~` (`find_local_files`, `open_local_path`), read/write clipboard (Wayland / KDE Klipper), and trigger desktop notifications (`notify-send`).
-- **Smart On-Demand Loading:** Desktop tools load automatically only when laptop commands are spoken or typed—keeping casual voice replies fast (~3–5s).
+- **Music & Media (`play_music`, `get_now_playing`, `control_media`):** Say *"Play Bruno Mars - Billionaire"* (local VLC or instant YouTube auto-play), *"Play Bruno Mars - Billionaire on Spotify"* (native Spotify app), *"What song is playing?"*, *"Pause music"*, or *"Next track"*.
+- **Apps, App Targets & Browser Search (`open_application`, `open_in_app`, `open_url`, `search_in_browser`):** Say *"Open my Spotify app"*, *"Open Downloads in VS Code"*, *"Open a terminal in Downloads"*, *"Open YouTube"*, or *"Search GitHub for openjarvis"*.
+- **System, Volume, Brightness, Screenshots & Lock:** Say *"Check battery"*, *"Set volume to 60%"*, *"Set brightness to 70%"*, *"Take a screenshot"* (KDE `spectacle`), *"Lock my laptop"*, *"Read clipboard"*, or *"Notify me ..."*.
+- **Sub-50ms Fast-Path & Micro Tool Groups:** Direct laptop commands execute deterministically with `0` LLM tokens; multi-step or creative tasks route to the LLM with only 1–3 relevant tool schemas and an adaptive `512`-token tool budget.
 
 ## Setup
 

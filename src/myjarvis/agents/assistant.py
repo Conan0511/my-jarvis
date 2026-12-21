@@ -85,7 +85,7 @@ _GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "desktop_media": re.compile(
-        r"\b(play|pause|resume|next track|previous track|music|media|song)\b",
+        r"\b(play|pause|resume|next track|previous track|music|media|song|playing|spotify|youtube|vlc)\b",
         re.IGNORECASE,
     ),
     "desktop_files": re.compile(
@@ -93,7 +93,7 @@ _GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "desktop_misc": re.compile(
-        r"\b(clipboard|copy|paste|notify|notification)\b",
+        r"\b(clipboard|copy|paste|notify|notification|brightness|screenshot|lock)\b",
         re.IGNORECASE,
     ),
 }
@@ -441,12 +441,42 @@ def create_assistant(
                 return _desktop.open_application(app_name)
 
             @agent.tool
+            def open_in_app(
+                ctx: RunContext[AgentDeps], app_name: str, target_path: str
+            ) -> str:
+                """Open a specific folder or file inside an app (e.g. app_name='vs code', target_path='my-jarvis')."""
+                del ctx
+                return _desktop.open_in_app(app_name, target_path)
+
+            @agent.tool
             def open_url(ctx: RunContext[AgentDeps], url_or_site: str) -> str:
                 """Open a website URL or web shortcut (youtube, github, gmail, google) in the web browser. Do not use for installed desktop apps like Spotify."""
                 del ctx
                 return _desktop.open_url(url_or_site)
 
+            @agent.tool
+            def search_in_browser(
+                ctx: RunContext[AgentDeps], query: str, engine: str = "google"
+            ) -> str:
+                """Open a browser search on google, youtube, github, wikipedia, reddit, or duckduckgo."""
+                del ctx
+                return _desktop.search_in_browser(query, engine=engine)
+
         if "desktop_media" in active_groups:
+
+            @agent.tool
+            def play_music(
+                ctx: RunContext[AgentDeps], query: str, source: str = "auto"
+            ) -> str:
+                """Play a specific song or video (e.g. 'Bruno Mars - Billionaire'). source: 'auto', 'youtube', 'spotify', or 'local'."""
+                del ctx
+                return _desktop.play_music(query, source=source)
+
+            @agent.tool
+            def get_now_playing(ctx: RunContext[AgentDeps]) -> str:
+                """Check what song or video is currently playing in Spotify, YouTube, or VLC."""
+                del ctx
+                return _desktop.get_now_playing()
 
             @agent.tool
             def control_media(ctx: RunContext[AgentDeps], action: str) -> str:
@@ -471,6 +501,28 @@ def create_assistant(
                 return _desktop.open_local_path(path)
 
         if "desktop_misc" in active_groups:
+
+            @agent.tool
+            def control_brightness(
+                ctx: RunContext[AgentDeps], action: str, level: int | None = None
+            ) -> str:
+                """Control laptop screen brightness: get, set (5-100), up, or down."""
+                del ctx
+                return _desktop.control_brightness(action, level=level)
+
+            @agent.tool
+            def take_screenshot(
+                ctx: RunContext[AgentDeps], save_path: str | None = None
+            ) -> str:
+                """Take a fullscreen screenshot saved into ~/Pictures/Screenshots."""
+                del ctx
+                return _desktop.take_screenshot(save_path=save_path)
+
+            @agent.tool
+            def lock_screen(ctx: RunContext[AgentDeps]) -> str:
+                """Lock the laptop screen immediately."""
+                del ctx
+                return _desktop.lock_screen()
 
             @agent.tool
             def send_notification(

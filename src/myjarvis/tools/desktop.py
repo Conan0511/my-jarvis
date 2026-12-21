@@ -6,8 +6,11 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
+
+import httpx
 
 DESKTOP_APP_DIRS: tuple[Path, ...] = (
     Path("/usr/share/applications"),
@@ -518,3 +521,372 @@ def manage_clipboard(action: str, text: str | None = None) -> str:
         return "No clipboard writer available."
 
     return "Unknown clipboard action. Use 'read' or 'write'."
+
+
+_SEARCH_ENGINE_URLS: dict[str, str] = {
+    "google": "https://www.google.com/search?q={q}",
+    "youtube": "https://www.youtube.com/results?search_query={q}",
+    "github": "https://github.com/search?q={q}",
+    "wikipedia": "https://en.wikipedia.org/w/index.php?search={q}",
+    "reddit": "https://www.reddit.com/search/?q={q}",
+    "duckduckgo": "https://duckduckgo.com/?q={q}",
+}
+
+_AUDIO_EXTS: frozenset[str] = frozenset({".mp3", ".flac", ".wav", ".ogg", ".m4a", ".opus", ".mp4", ".mkv", ".webm"})
+_YT_VIDEO_ID_RE = re.compile(r'"videoId":"([A-Za-z0-9_-]{11})"')
+
+
+def _find_local_media_file(query: str) -> Path | None:
+    """Look for a matching local audio/video file in ~/Music, ~/Videos, or ~/Downloads."""
+    terms = [t.lower() for t in re.split(r"[\s\-_,]+", query.strip()) if len(t) >= 2]
+    if not terms:
+        return None
+    home = Path.home().resolve()
+    for sub in ("Music", "Videos", "Downloads"):
+        folder = home / sub
+        if not folder.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(folder):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in SKIP_SEARCH_DIRS]
+            for fname in filenames:
+                p = Path(dirpath) / fname
+                if p.suffix.lower() not in _AUDIO_EXTS:
+                    continue
+                low = fname.lower()
+                if all(term in low for term in terms):
+                    return p
+    return None
+
+
+def _resolve_youtube_watch_url(query: str, timeout: float = 5.0) -> str | None:
+    """Resolve the top YouTube video watch URL for a song/video query (no API key needed)."""
+    search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+    try:
+        resp = httpx.get(
+            search_url,
+            timeout=timeout,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+        )
+        resp.raise_for_status()
+        match = _YT_VIDEO_ID_RE.search(resp.text)
+        if match:
+            return f"https://www.youtube.com/watch?v={match.group(1)}"
+    except Exception:
+        return None
+    return None
+
+
+def play_music(query: str, source: str = "auto") -> str:
+    """
+    Play a specific song or video across local files (VLC), YouTube (auto-play), or Spotify app.
+
+    - `source="spotify"`: opens `spotify:search:<query>` directly in the native Spotify desktop app.
+    - `source="youtube"`: resolves the top YouTube watch URL and opens it for immediate playback.
+    - `source="local"`: finds a matching local media file in ~/Music, ~/Videos, or ~/Downloads and plays in VLC.
+    - `source="auto"`: checks local ~/Music first, then auto-plays top YouTube match in your browser.
+    """
+    cleaned = query.strip()
+    if not cleaned:
+        return "Please tell me what song or video you want to play."
+
+    src = source.strip().lower()
+    opener = shutil.which("xdg-open") or shutil.which("kioclient")
+
+    if src == "spotify":
+        uri = f"spotify:search:{quote_plus(cleaned)}"
+        # Prefer native Spotify Snap/binary URI launch so it never falls back to browser
+        spotify_bin = shutil.which("spotify")
+        if spotify_bin:
+            subprocess.Popen(
+                [spotify_bin, f"--uri={uri}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return f"Opened '{cleaned}' in the Spotify desktop app."
+        if opener:
+            cmd = [opener, uri] if opener.endswith("xdg-open") else [opener, "exec", uri]
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return f"Opened '{cleaned}' in Spotify."
+        return "Spotify launcher is not available."
+
+    if src in {"local", "vlc", "auto"}:
+        local_match = _find_local_media_file(cleaned)
+        if local_match is not None:
+            vlc = shutil.which("vlc")
+            player_cmd = [vlc, str(local_match)] if vlc else ([opener, str(local_match)] if opener else None)
+            if player_cmd:
+                subprocess.Popen(
+                    player_cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return f"Playing local file '{local_match.name}' in {'VLC' if vlc else 'default player'}."
+        if src in {"local", "vlc"}:
+            return f"No local media file matching '{cleaned}' found in Music, Videos, or Downloads."
+
+    # YouTube auto-play (for source="youtube" or source="auto" fallback)
+    watch_url = _resolve_youtube_watch_url(cleaned)
+    target_url = watch_url or f"https://www.youtube.com/results?search_query={quote_plus(cleaned)}"
+    if not opener:
+        return f"Resolved URL: {target_url} (no browser opener available)."
+    cmd = [opener, target_url] if opener.endswith("xdg-open") else [opener, "exec", target_url]
+    subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    if watch_url:
+        return f"Playing '{cleaned}' on YouTube ({watch_url})."
+    return f"Opened YouTube search for '{cleaned}'."
+
+
+def get_now_playing() -> str:
+    """Query active MPRIS2 media players (Spotify, YouTube/browser, VLC) for current track info."""
+    if shutil.which("playerctl"):
+        code, out, _ = _run_cmd(["playerctl", "metadata", "--format", "{{status}}: {{title}} — {{artist}}"])
+        if code == 0 and out:
+            return out
+
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+    if not qdbus:
+        return "No media status backend (playerctl or qdbus6) available."
+
+    code, out, _ = _run_cmd([qdbus], timeout=2.0)
+    players = [
+        line.strip()
+        for line in out.splitlines()
+        if line.strip().startswith("org.mpris.MediaPlayer2.")
+    ]
+    if not players:
+        return "Nothing is currently playing."
+
+    summaries: list[str] = []
+    for player in players:
+        short_name = player.replace("org.mpris.MediaPlayer2.", "").split(".")[0]
+        _, status, _ = _run_cmd(
+            [qdbus, player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.PlaybackStatus"],
+            timeout=1.5,
+        )
+        _, meta, _ = _run_cmd(
+            [qdbus, player, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player.Metadata"],
+            timeout=1.5,
+        )
+        title = ""
+        artist = ""
+        for line in meta.splitlines():
+            if line.startswith("xesam:title:"):
+                title = line.split(":", 2)[2].strip()
+            elif line.startswith("xesam:artist:"):
+                artist = line.split(":", 2)[2].strip()
+        if title:
+            label = f"{title} — {artist}" if artist else title
+            summaries.append(f"{status or 'Active'} on {short_name}: {label}")
+
+    return "\n".join(summaries) if summaries else "Nothing is currently playing."
+
+
+def search_in_browser(query: str, engine: str = "google") -> str:
+    """Open a live search query in your browser (google, youtube, github, wikipedia, reddit, duckduckgo)."""
+    cleaned = query.strip()
+    if not cleaned:
+        return "Please provide a search query."
+    eng = engine.strip().lower()
+    template = _SEARCH_ENGINE_URLS.get(eng, _SEARCH_ENGINE_URLS["google"])
+    url = template.format(q=quote_plus(cleaned))
+    return open_url(url)
+
+
+def _resolve_user_target_path(target_name: str) -> Path | None:
+    """Resolve friendly folder names or relative paths safely inside $HOME."""
+    home = Path.home().resolve()
+    raw = target_name.strip().strip("\"'")
+    low = raw.lower()
+
+    shortcuts = {
+        "home": home,
+        "~": home,
+        "downloads": home / "Downloads",
+        "documents": home / "Documents",
+        "desktop": home / "Desktop",
+        "music": home / "Music",
+        "pictures": home / "Pictures",
+        "videos": home / "Videos",
+        "my-jarvis": Path.cwd().resolve(),
+        "jarvis": Path.cwd().resolve(),
+    }
+    if low in shortcuts and shortcuts[low].exists():
+        return shortcuts[low].resolve()
+
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        for base in (Path.cwd(), home, home / "Downloads", home / "Documents", home / "Desktop", home / "Downloads" / "Coding Projects"):
+            probe = (base / candidate).resolve()
+            if probe.exists() and (probe == home or probe.is_relative_to(home)):
+                return probe
+        return None
+
+    resolved = candidate.resolve()
+    if resolved.exists() and (resolved == home or resolved.is_relative_to(home)):
+        return resolved
+    return None
+
+
+def open_in_app(app_name: str, target_path: str) -> str:
+    """Open a specific folder or file inside a chosen app (VS Code, Dolphin, Konsole, Kate, VLC)."""
+    resolved = _resolve_user_target_path(target_path)
+    if resolved is None:
+        return f"Could not find '{target_path}' inside your home folder."
+
+    app = normalize_app_query(app_name)
+    cmd: list[str] | None = None
+
+    if app in {"vscode", "vs code", "visual studio code", "code"}:
+        exe = shutil.which("code")
+        if exe:
+            cmd = [exe, str(resolved)]
+    elif app in {"dolphin", "files", "file manager"}:
+        exe = shutil.which("dolphin") or shutil.which("nautilus")
+        if exe:
+            cmd = [exe, str(resolved)]
+    elif app in {"konsole", "terminal"}:
+        exe = shutil.which("konsole")
+        target_dir = resolved if resolved.is_dir() else resolved.parent
+        if exe:
+            cmd = [exe, "--workdir", str(target_dir)]
+    elif app in {"kate", "editor"}:
+        exe = shutil.which("kate") or shutil.which("code")
+        if exe:
+            cmd = [exe, str(resolved)]
+    elif app == "vlc":
+        exe = shutil.which("vlc")
+        if exe:
+            cmd = [exe, str(resolved)]
+    elif app in {"firefox", "brave", "edge", "browser"}:
+        exe = shutil.which("firefox") or shutil.which("xdg-open")
+        if exe:
+            cmd = [exe, str(resolved)]
+
+    if cmd is None:
+        opener = shutil.which("xdg-open")
+        if not opener:
+            return f"Could not launch '{app_name}' for {resolved}."
+        cmd = [opener, str(resolved)]
+
+    subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return f"Opened {resolved.name} in {app_name}."
+
+
+_KDE_BRIGHTNESS_SVC = "org.kde.Solid.PowerManagement"
+_KDE_BRIGHTNESS_PATH = "/org/kde/Solid/PowerManagement/Actions/BrightnessControl"
+
+
+def control_brightness(action: str, level: int | None = None) -> str:
+    """Control laptop screen brightness (get, set 5-100%, up, down) via KDE PowerDevil or brightnessctl."""
+    act = action.strip().lower()
+    step = max(5, min(level if level is not None else 10, 50))
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+
+    if qdbus:
+        c1, cur_s, _ = _run_cmd([qdbus, _KDE_BRIGHTNESS_SVC, _KDE_BRIGHTNESS_PATH, "brightness"])
+        c2, max_s, _ = _run_cmd([qdbus, _KDE_BRIGHTNESS_SVC, _KDE_BRIGHTNESS_PATH, "brightnessMax"])
+        if c1 == 0 and c2 == 0 and cur_s.isdigit() and max_s.isdigit() and int(max_s) > 0:
+            cur_val = int(cur_s)
+            max_val = int(max_s)
+            cur_pct = int(round((cur_val / max_val) * 100))
+
+            if act == "get":
+                return f"Current screen brightness: {cur_pct}%."
+            if act == "set":
+                if level is None:
+                    return "Please specify a brightness percentage between 5 and 100."
+                target_pct = max(5, min(int(level), 100))
+            elif act == "up":
+                target_pct = min(100, cur_pct + step)
+            elif act == "down":
+                target_pct = max(5, cur_pct - step)
+            else:
+                return "Unknown brightness action. Use get, set, up, or down."
+
+            new_raw = int(round((target_pct / 100.0) * max_val))
+            _run_cmd([qdbus, _KDE_BRIGHTNESS_SVC, _KDE_BRIGHTNESS_PATH, "setBrightness", str(new_raw)])
+            return f"Screen brightness set to {target_pct}%."
+
+    if shutil.which("brightnessctl"):
+        if act == "get":
+            _, cur, _ = _run_cmd(["brightnessctl", "g"])
+            _, mx, _ = _run_cmd(["brightnessctl", "m"])
+            if cur.isdigit() and mx.isdigit() and int(mx) > 0:
+                return f"Current screen brightness: {int(round(int(cur) / int(mx) * 100))}%."
+        elif act == "set" and level is not None:
+            pct = max(5, min(int(level), 100))
+            _run_cmd(["brightnessctl", "s", f"{pct}%"])
+            return f"Screen brightness set to {pct}%."
+        elif act == "up":
+            _run_cmd(["brightnessctl", "s", f"+{step}%"])
+            return f"Brightness raised by {step}%."
+        elif act == "down":
+            _run_cmd(["brightnessctl", "s", f"{step}%-"])
+            return f"Brightness lowered by {step}%."
+
+    return "No screen brightness controller (KDE PowerDevil or brightnessctl) is available."
+
+
+def take_screenshot(save_path: str | None = None) -> str:
+    """Capture a fullscreen screenshot via KDE spectacle (or grim) into ~/Pictures/Screenshots."""
+    home = Path.home().resolve()
+    if save_path:
+        dest = Path(save_path).expanduser()
+        if not dest.is_absolute():
+            dest = (home / "Pictures" / "Screenshots" / dest).resolve()
+        else:
+            dest = dest.resolve()
+        if dest != home and not dest.is_relative_to(home):
+            return f"Access denied: screenshots must be saved inside {home}."
+    else:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        dest = home / "Pictures" / "Screenshots" / f"jarvis-{stamp}.png"
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    if shutil.which("spectacle"):
+        code, _, err = _run_cmd(["spectacle", "-b", "-n", "-f", "-o", str(dest)], timeout=8.0)
+        if code == 0 and dest.is_file():
+            return f"Screenshot saved to {dest}."
+        return f"Screenshot failed: {err or 'spectacle error'}"
+
+    if shutil.which("grim"):
+        code, _, err = _run_cmd(["grim", str(dest)], timeout=8.0)
+        if code == 0 and dest.is_file():
+            return f"Screenshot saved to {dest}."
+        return f"Screenshot failed: {err or 'grim error'}"
+
+    return "No Wayland screenshot tool (spectacle or grim) is installed."
+
+
+def lock_screen() -> str:
+    """Lock the current Linux/Wayland desktop session."""
+    if shutil.which("loginctl"):
+        code, _, _ = _run_cmd(["loginctl", "lock-session"])
+        if code == 0:
+            return "Screen locked."
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+    if qdbus:
+        code, _, _ = _run_cmd([qdbus, "org.freedesktop.ScreenSaver", "/ScreenSaver", "Lock"])
+        if code == 0:
+            return "Screen locked."
+    return "No screen locker (loginctl or KDE ScreenSaver) is available."
+

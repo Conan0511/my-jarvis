@@ -159,3 +159,85 @@ async def test_voice_loop_uses_fastpath_with_zero_llm_calls(tmp_path: Path) -> N
     assert "Battery:" in turn.response
     assert len(spoken) == 1
 
+
+def test_play_music_open_in_app_brightness_screenshot_and_fastpath(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg = JarvisConfig()
+    launched: list[list[str]] = []
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda cmd, **_kw: launched.append(cmd))
+
+    # 1. Play song on Spotify app -> uses native spotify binary --uri=spotify:search:...
+    monkeypatch.setattr(desktop.shutil, "which", lambda cmd: f"/snap/bin/{cmd}" if cmd == "spotify" else f"/usr/bin/{cmd}")
+    r_sp = try_fastpath_command("Play Bruno Mars - Billionaire on Spotify", cfg)
+    assert r_sp is not None and r_sp.tool_name == "play_music"
+    assert r_sp.tool_args == {"query": "Bruno Mars - Billionaire", "source": "spotify"}
+    assert launched[-1][0] == "/snap/bin/spotify"
+    assert "spotify:search:Bruno+Mars" in launched[-1][1]
+
+    # 2. Play song (auto -> YouTube resolved watch URL)
+    monkeypatch.setattr(desktop, "_find_local_media_file", lambda _q: None)
+    monkeypatch.setattr(
+        desktop,
+        "_resolve_youtube_watch_url",
+        lambda _q: "https://www.youtube.com/watch?v=8aRor905cCw",
+    )
+    r_yt = try_fastpath_command("Play Bruno Mars - Billionaire", cfg)
+    assert r_yt is not None and r_yt.tool_name == "play_music"
+    assert "8aRor905cCw" in r_yt.response
+
+    # 3. Generic "Play music" still routes to control_media (not play_music)
+    monkeypatch.setattr(desktop, "control_media", lambda act: f"media:{act}")
+    r_med = try_fastpath_command("Play music", cfg)
+    assert r_med is not None and r_med.tool_name == "control_media" and r_med.response == "media:play"
+
+    # 4. Open folder in specific app ("Open my-jarvis in VS Code", "Open terminal in Downloads")
+    fake_home = tmp_path / "home"
+    dl = fake_home / "Downloads"
+    dl.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    r_open_in = try_fastpath_command("Open Downloads in VS Code", cfg)
+    assert r_open_in is not None and r_open_in.tool_name == "open_in_app"
+    assert launched[-1] == ["/usr/bin/code", str(dl.resolve())]
+
+    r_term = try_fastpath_command("Open a terminal in Downloads", cfg)
+    assert r_term is not None and r_term.tool_name == "open_in_app"
+    assert launched[-1] == ["/usr/bin/konsole", "--workdir", str(dl.resolve())]
+
+    # 5. Browser search ("Search GitHub for openjarvis")
+    r_search = try_fastpath_command("Search GitHub for openjarvis", cfg)
+    assert r_search is not None and r_search.tool_name == "search_in_browser"
+    assert "github.com/search?q=openjarvis" in launched[-1][-1]
+
+    # 6. Brightness via KDE PowerDevil qdbus6
+    qdbus_calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw):
+        qdbus_calls.append(cmd)
+        if cmd[-1] == "brightness":
+            return 0, "3000", ""
+        if cmd[-1] == "brightnessMax":
+            return 0, "10000", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(desktop, "_run_cmd", fake_run)
+    r_bright = try_fastpath_command("Set brightness to 70%", cfg)
+    assert r_bright is not None and r_bright.tool_name == "control_brightness"
+    assert "70%" in r_bright.response
+    assert any(cmd[-2:] == ["setBrightness", "7000"] for cmd in qdbus_calls)
+
+    # 7. Now playing, screenshot, and lock screen fast-path routing
+    monkeypatch.setattr(desktop, "get_now_playing", lambda: "Playing on spotify: Billionaire — Bruno Mars")
+    r_np = try_fastpath_command("What song is playing?", cfg)
+    assert r_np is not None and "Billionaire" in r_np.response
+
+    monkeypatch.setattr(desktop, "take_screenshot", lambda: "Screenshot saved to /tmp/s.png.")
+    r_ss = try_fastpath_command("Take a screenshot", cfg)
+    assert r_ss is not None and r_ss.tool_name == "take_screenshot"
+
+    monkeypatch.setattr(desktop, "lock_screen", lambda: "Screen locked.")
+    r_lk = try_fastpath_command("Lock my laptop", cfg)
+    assert r_lk is not None and r_lk.tool_name == "lock_screen"
+
+
