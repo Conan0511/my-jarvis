@@ -10,9 +10,13 @@ max_tokens = 384
 
 [cloud]
 enabled = false
+provider = "custom"
+mode = "always"
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 api_key_env = "MYJARVIS_CLOUD_API_KEY"
+max_tokens = 1024
+fallback_to_local = true
 
 [agent]
 name = "Jarvis"

@@ -15,7 +15,7 @@ from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserProm
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.prompt import Confirm
+from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
 from myjarvis.agents.assistant import (
@@ -25,7 +25,14 @@ from myjarvis.agents.assistant import (
     select_tool_groups,
     trim_message_history,
 )
-from myjarvis.core.config import JarvisConfig, load_config
+from myjarvis.core.config import (
+    CLOUD_PROVIDER_PRESETS,
+    SECRETS_ENV_PATH,
+    JarvisConfig,
+    load_config,
+    save_secret_env,
+    update_cloud_config_toml,
+)
 from myjarvis.core.router import ModelRouter
 from myjarvis.evals.bench import BenchStore, run_benchmark
 from myjarvis.evals.optimizer import OptimizationStore, OptimizerPolicy, run_optimization
@@ -59,11 +66,16 @@ memory_app = typer.Typer(help="Manage long-term personal memories.", no_args_is_
 sessions_app = typer.Typer(help="Manage persisted chat sessions.", no_args_is_help=True)
 skills_app = typer.Typer(help="Browse, inspect, and install Markdown skills.", no_args_is_help=True)
 mcp_app = typer.Typer(help="Inspect and test configured MCP servers.", no_args_is_help=True)
+cloud_app = typer.Typer(
+    help="Connect a fast cloud brain (Gemini, Groq, OpenRouter, OpenAI).",
+    no_args_is_help=True,
+)
 
 app.add_typer(memory_app, name="memory")
 app.add_typer(sessions_app, name="sessions")
 app.add_typer(skills_app, name="skills")
 app.add_typer(mcp_app, name="mcp")
+app.add_typer(cloud_app, name="cloud")
 
 console = Console()
 
@@ -180,10 +192,16 @@ async def _run_turn(
     limits = build_usage_limits(cfg)
     prompt_history = trim_message_history(
         full_history,
-        max_messages=cfg.agent.max_history_messages,
+        max_messages=(
+            max(cfg.agent.max_history_messages, 12)
+            if decision.target == "cloud"
+            else cfg.agent.max_history_messages
+        ),
     )
 
     started = time.perf_counter()
+    active_target = decision.target
+    active_model_name = decision.model_name
     try:
         async with agent.run_stream(
             prompt,
@@ -203,8 +221,41 @@ async def _run_turn(
             all_messages = [*full_history, *new_messages]
             usage = result.usage
     except Exception as exc:
-        console.print(_format_connection_hint(cfg, exc))
-        raise typer.Exit(code=1) from exc
+        if decision.target == "cloud" and not force_cloud and cfg.cloud.fallback_to_local:
+            console.print(
+                f"\n[yellow]Cloud brain unavailable ({exc}); falling back to local {cfg.local.model}...[/yellow]"
+            )
+            local_model = router.build_local_model(max_tokens=effective_max_tokens)
+            local_agent = create_assistant(cfg, model=local_model, tool_groups=tool_groups)
+            local_history = trim_message_history(
+                full_history, max_messages=cfg.agent.max_history_messages
+            )
+            active_target = "local"
+            active_model_name = cfg.local.model
+            try:
+                async with local_agent.run_stream(
+                    prompt,
+                    deps=deps,
+                    message_history=local_history,
+                    usage_limits=limits,
+                    toolsets=mcp_toolsets or None,
+                ) as result:
+                    collected = []
+                    async for delta in result.stream_text(delta=True):
+                        collected.append(delta)
+                        console.print(delta, end="", markup=False, highlight=False)
+                    console.print()
+
+                    response_text = "".join(collected)
+                    new_messages = list(result.new_messages())
+                    all_messages = [*full_history, *new_messages]
+                    usage = result.usage
+            except Exception as local_exc:
+                console.print(_format_connection_hint(cfg, local_exc))
+                raise typer.Exit(code=1) from local_exc
+        else:
+            console.print(_format_connection_hint(cfg, exc))
+            raise typer.Exit(code=1) from exc
 
     latency_ms = int((time.perf_counter() - started) * 1000)
     input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
@@ -215,8 +266,8 @@ async def _run_turn(
 
     trace_id = TraceLogger(db).log_run(
         session_id=session_id,
-        route_target=decision.target,
-        model_name=decision.model_name,
+        route_target=active_target,
+        model_name=active_model_name,
         prompt=prompt,
         response=response_text,
         tool_calls=extract_tool_calls(new_messages),
@@ -1282,6 +1333,159 @@ def voice_test(
             border_style="green" if text else "yellow",
         )
     )
+
+
+@cloud_app.command("setup")
+def cloud_setup(
+    provider: str | None = typer.Option(
+        None, "--provider", "-p", help="Provider preset: gemini, groq, openrouter, openai, or custom."
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", help="API key (if omitted, prompts securely without echoing)."
+    ),
+    model: str | None = typer.Option(None, "--model", "-m", help="Override default model name."),
+    mode: str = typer.Option(
+        "always",
+        "--mode",
+        help="Routing mode: 'always' (cloud for all LLM turns, local fastpath for OS commands) or 'smart' (complex turns only).",
+    ),
+    no_test: bool = typer.Option(False, "--no-test", help="Skip live connection test."),
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Connect a fast cloud brain (Gemini, Groq, OpenRouter, or OpenAI) in 30 seconds."""
+    cfg = load_config(config_path)
+
+    if not provider:
+        table = Table(title="Cloud Brain Providers (Local fast-path still handles OS commands offline)")
+        table.add_column("Provider", style="cyan")
+        table.add_column("Default Model")
+        table.add_column("Notes")
+        table.add_column("Free API Key URL", style="dim")
+        for key, info in CLOUD_PROVIDER_PRESETS.items():
+            table.add_row(key, info["model"], info["note"], info["signup_url"])
+        console.print(table)
+        provider = Prompt.ask(
+            "Choose provider",
+            choices=[*CLOUD_PROVIDER_PRESETS.keys(), "custom"],
+            default="gemini",
+        )
+
+    prov_key = provider.strip().lower()
+    if prov_key in CLOUD_PROVIDER_PRESETS:
+        preset = CLOUD_PROVIDER_PRESETS[prov_key]
+        base_url = preset["base_url"]
+        chosen_model = model or preset["model"]
+        api_key_env = preset["api_key_env"]
+        console.print(
+            f"[dim]Selected {preset['name']} ({chosen_model}). Get a key at: {preset['signup_url']}[/dim]"
+        )
+    else:
+        prov_key = "custom"
+        base_url = Prompt.ask("OpenAI-compatible base URL", default=cfg.cloud.base_url)
+        chosen_model = model or Prompt.ask("Model name", default=cfg.cloud.model)
+        api_key_env = "MYJARVIS_CLOUD_API_KEY"
+
+    chosen_mode = mode.strip().lower()
+    if chosen_mode not in {"always", "smart", "long-only"}:
+        console.print("[red]Mode must be 'always', 'smart', or 'long-only'.[/red]")
+        raise typer.Exit(code=1)
+
+    entered_key = (api_key or "").strip()
+    if not entered_key:
+        entered_key = Prompt.ask(f"Paste your {api_key_env}", password=True).strip()
+    if not entered_key:
+        console.print("[red]No API key entered. Cancelled.[/red]")
+        raise typer.Exit(code=1)
+
+    secrets_file = save_secret_env(api_key_env, entered_key)
+    target_cfg_path = cfg.config_path or (Path.cwd() / "config.toml")
+    update_cloud_config_toml(
+        target_cfg_path,
+        enabled=True,
+        provider=prov_key,
+        mode=chosen_mode,
+        base_url=base_url,
+        model=chosen_model,
+        api_key_env=api_key_env,
+        max_tokens=max(cfg.cloud.max_tokens, 1024),
+        fallback_to_local=True,
+    )
+
+    console.print(f"[green]Saved API key securely to[/green] {secrets_file} (chmod 600)")
+    console.print(f"[green]Updated cloud brain in[/green] {target_cfg_path}")
+
+    if not no_test:
+        updated_cfg = load_config(target_cfg_path)
+        console.print(f"[dim]Testing live connection to {prov_key} ({chosen_model})...[/dim]")
+        t0 = time.perf_counter()
+        ok, detail = asyncio.run(ModelRouter(updated_cfg).check_cloud_health())
+        ms = int((time.perf_counter() - t0) * 1000)
+        if ok:
+            console.print(f"[bold green]Connected![/bold green] Reply: '{detail}' ({ms}ms)")
+        else:
+            console.print(f"[yellow]Connection test failed ({ms}ms):[/yellow] {detail}")
+            console.print(
+                "[dim]Double-check your API key or model name, then run `jarvis cloud test`.[/dim]"
+            )
+
+
+@cloud_app.command("status")
+def cloud_status(
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Show active cloud brain configuration and key status."""
+    cfg = load_config(config_path)
+    key = cfg.cloud.api_key
+    masked = f"{key[:4]}...{key[-4:]}" if key and len(key) > 10 else ("set" if key else "missing")
+    table = Table(title="Jarvis Cloud Brain Status")
+    table.add_column("Setting", style="cyan")
+    table.add_column("Value")
+    table.add_row("Enabled", "[green]yes[/green]" if cfg.cloud.enabled else "[yellow]no (local only)[/yellow]")
+    table.add_row("Provider", cfg.cloud.provider)
+    table.add_row("Model", cfg.cloud.model)
+    table.add_row("Routing Mode", cfg.cloud.mode)
+    table.add_row("Base URL", cfg.cloud.base_url)
+    table.add_row("API Key", f"{cfg.cloud.api_key_env} ({masked})")
+    table.add_row("Secrets File", str(SECRETS_ENV_PATH))
+    table.add_row("Offline Fallback", f"local Ollama ({cfg.local.model})" if cfg.cloud.fallback_to_local else "disabled")
+    console.print(table)
+
+
+@cloud_app.command("test")
+def cloud_test(
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Send a tiny live ping to verify your configured cloud brain."""
+    cfg = load_config(config_path)
+    t0 = time.perf_counter()
+    ok, detail = asyncio.run(ModelRouter(cfg).check_cloud_health())
+    ms = int((time.perf_counter() - t0) * 1000)
+    if ok:
+        console.print(f"[bold green]Cloud OK[/bold green] ({cfg.cloud.provider}: {cfg.cloud.model}) • {ms}ms • '{detail}'")
+    else:
+        console.print(f"[red]Cloud test failed[/red] ({ms}ms): {detail}")
+        raise typer.Exit(code=1)
+
+
+@cloud_app.command("disable")
+def cloud_disable(
+    config_path: Path | None = typer.Option(None, "--config", "-c", help="Path to config.toml."),
+) -> None:
+    """Switch back to 100% offline local Ollama mode (keeps saved key intact)."""
+    cfg = load_config(config_path)
+    target_cfg_path = cfg.config_path or (Path.cwd() / "config.toml")
+    update_cloud_config_toml(
+        target_cfg_path,
+        enabled=False,
+        provider=cfg.cloud.provider,
+        mode=cfg.cloud.mode,
+        base_url=cfg.cloud.base_url,
+        model=cfg.cloud.model,
+        api_key_env=cfg.cloud.api_key_env,
+        max_tokens=cfg.cloud.max_tokens,
+        fallback_to_local=cfg.cloud.fallback_to_local,
+    )
+    console.print("[green]Cloud brain disabled. MyJarvis is back to 100% local Ollama mode.[/green]")
 
 
 @app.command("show-config")

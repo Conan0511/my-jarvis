@@ -3,10 +3,49 @@
 from __future__ import annotations
 
 import os
+import re
+import stat
 import tomllib
 from pathlib import Path
 
 from pydantic import BaseModel, Field
+
+SECRETS_ENV_PATH = Path.home() / ".myjarvis" / "secrets.env"
+
+CLOUD_PROVIDER_PRESETS: dict[str, dict[str, str]] = {
+    "groq": {
+        "name": "Groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "llama-3.3-70b-versatile",
+        "api_key_env": "GROQ_API_KEY",
+        "signup_url": "https://console.groq.com/keys",
+        "note": "Free tier, ultra-fast (~0.4s replies), strong tool calling",
+    },
+    "gemini": {
+        "name": "Google Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "model": "gemini-2.5-flash",
+        "api_key_env": "GEMINI_API_KEY",
+        "signup_url": "https://aistudio.google.com/apikey",
+        "note": "Free tier, very smart reasoning, coding & voice typo recovery",
+    },
+    "openrouter": {
+        "name": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "meta-llama/llama-3.3-70b-instruct:free",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "signup_url": "https://openrouter.ai/keys",
+        "note": "Gateway to many free and frontier models",
+    },
+    "openai": {
+        "name": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "api_key_env": "OPENAI_API_KEY",
+        "signup_url": "https://platform.openai.com/api-keys",
+        "note": "Paid API, reliable general-purpose assistant",
+    },
+}
 
 
 class LocalModelConfig(BaseModel):
@@ -19,14 +58,21 @@ class LocalModelConfig(BaseModel):
 
 class CloudModelConfig(BaseModel):
     enabled: bool = False
+    provider: str = "custom"  # "groq" | "gemini" | "openrouter" | "openai" | "custom"
+    mode: str = "smart"  # "always" | "smart" | "long-only"
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini"
     api_key_env: str = "MYJARVIS_CLOUD_API_KEY"
+    max_tokens: int = Field(default=1024, ge=64, le=16384)
+    fallback_to_local: bool = True
 
     @property
     def api_key(self) -> str | None:
-        value = os.getenv(self.api_key_env)
-        return value.strip() if value and value.strip() else None
+        for env_name in (self.api_key_env, "MYJARVIS_CLOUD_API_KEY"):
+            value = os.getenv(env_name)
+            if value and value.strip():
+                return value.strip()
+        return None
 
 
 class AgentConfig(BaseModel):
@@ -205,8 +251,107 @@ def discover_config_path(explicit_path: Path | None = None) -> Path | None:
     return None
 
 
+def load_secrets_env(secrets_path: Path | None = None) -> dict[str, str]:
+    """Load key=value pairs from ~/.myjarvis/secrets.env into os.environ (without overwriting)."""
+    if secrets_path is None and os.getenv("PYTEST_CURRENT_TEST"):
+        return {}
+    path = (secrets_path or SECRETS_ENV_PATH).expanduser()
+    if not path.is_file():
+        return {}
+
+    loaded: dict[str, str] = {}
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip("\"'")
+            if key and val:
+                loaded[key] = val
+                os.environ.setdefault(key, val)
+    except OSError:
+        return {}
+    return loaded
+
+
+def save_secret_env(key: str, value: str, secrets_path: Path | None = None) -> Path:
+    """Persist an API key safely to ~/.myjarvis/secrets.env with chmod 600."""
+    path = (secrets_path or SECRETS_ENV_PATH).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    entries: dict[str, str] = {}
+    if path.is_file():
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip():
+                entries[k.strip()] = v.strip().strip("\"'")
+
+    entries[key.strip()] = value.strip()
+    lines = ["# MyJarvis local secrets (chmod 600 — never commit to git)"]
+    for k, v in sorted(entries.items()):
+        safe_v = v.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'{k}="{safe_v}"')
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+    os.environ[key.strip()] = value.strip()
+    return path
+
+
+def update_cloud_config_toml(
+    config_path: Path,
+    *,
+    enabled: bool,
+    provider: str,
+    mode: str,
+    base_url: str,
+    model: str,
+    api_key_env: str,
+    max_tokens: int = 1024,
+    fallback_to_local: bool = True,
+) -> Path:
+    """Safely update (or append) the [cloud] section in config.toml."""
+    def _q(val: str) -> str:
+        return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    block = (
+        "[cloud]\n"
+        f"enabled = {'true' if enabled else 'false'}\n"
+        f"provider = {_q(provider)}\n"
+        f"mode = {_q(mode)}\n"
+        f"base_url = {_q(base_url)}\n"
+        f"model = {_q(model)}\n"
+        f"api_key_env = {_q(api_key_env)}\n"
+        f"max_tokens = {int(max_tokens)}\n"
+        f"fallback_to_local = {'true' if fallback_to_local else 'false'}\n"
+    )
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    if not config_path.is_file():
+        config_path.write_text(block, encoding="utf-8")
+        return config_path
+
+    content = config_path.read_text(encoding="utf-8")
+    pattern = re.compile(r"(?ms)^\[cloud\]\s*\n.*?(?=^\[|\Z)")
+    if pattern.search(content):
+        updated = pattern.sub(block + "\n", content, count=1)
+    else:
+        sep = "\n\n" if content and not content.endswith("\n\n") else ""
+        updated = content.rstrip() + sep + block
+    config_path.write_text(updated, encoding="utf-8")
+    return config_path
+
+
 def load_config(config_path: Path | None = None) -> JarvisConfig:
     """Load JarvisConfig from TOML (if found) and apply environment overrides."""
+    load_secrets_env()
     found = discover_config_path(config_path)
     data: dict = {}
 
@@ -226,6 +371,10 @@ def load_config(config_path: Path | None = None) -> JarvisConfig:
         cfg.local.base_url = base_url
     if cloud_enabled := os.getenv("MYJARVIS_CLOUD_ENABLED"):
         cfg.cloud.enabled = cloud_enabled.lower() in {"1", "true", "yes", "on"}
+    if cloud_provider := os.getenv("MYJARVIS_CLOUD_PROVIDER"):
+        cfg.cloud.provider = cloud_provider
+    if cloud_mode := os.getenv("MYJARVIS_CLOUD_MODE"):
+        cfg.cloud.mode = cloud_mode
     if cloud_model := os.getenv("MYJARVIS_CLOUD_MODEL"):
         cfg.cloud.model = cloud_model
     if cloud_url := os.getenv("MYJARVIS_CLOUD_BASE_URL"):

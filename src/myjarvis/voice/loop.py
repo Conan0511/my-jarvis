@@ -110,7 +110,7 @@ class VoiceAssistantLoop:
         return self._resolved_voice_model
 
     async def warmup(self) -> None:
-        """Pre-load Whisper STT and keep the fast voice LLM warm in RAM."""
+        """Pre-load Whisper STT and keep the fast voice LLM warm in RAM (skipped when cloud-always)."""
         if not self.config.voice.preload_models:
             return
         if isinstance(self.stt, LocalWhisperSTT):
@@ -118,10 +118,23 @@ class VoiceAssistantLoop:
                 f"Pre-loading Whisper STT ({self.config.voice.whisper_model}, beam={self.config.voice.whisper_beam_size})..."
             )
             self.stt._ensure_model()
+        router = ModelRouter(self.config)
+        if (
+            self.injected_model is None
+            and not self.force_local
+            and (
+                self.force_cloud
+                or (router.cloud_ready() and (self.config.cloud.mode or "").lower() == "always")
+            )
+        ):
+            self.on_status(
+                f"Cloud brain active ({self.config.cloud.provider}: {self.config.cloud.model}) — instant startup!"
+            )
+            return
         if self.injected_model is None and not self.force_cloud:
             voice_model = await self._get_voice_model_name()
             self.on_status(f"Warming local voice LLM ({voice_model})...")
-            await ModelRouter(self.config).warmup_local_model(voice_model)
+            await router.warmup_local_model(voice_model)
 
     async def process_text_turn(self, transcript: str) -> VoiceTurnResult:
         """Stream a voice turn through MyJarvis with sentence-by-sentence TTS."""
@@ -170,10 +183,6 @@ class VoiceAssistantLoop:
                     model_name="fastpath",
                 )
 
-        prompt_history = trim_message_history(
-            full_history,
-            max_messages=min(self.config.agent.max_history_messages, 4),
-        )
         tool_groups = select_tool_groups(
             cleaned,
             tool_mode=self.config.agent.tool_mode,
@@ -186,7 +195,13 @@ class VoiceAssistantLoop:
             else self.config.voice.max_tokens
         )
         effective_num_ctx = max(self.config.voice.num_ctx, 2048) if tool_groups else self.config.voice.num_ctx
+        cloud_voice_tokens = (
+            max(512, self.config.cloud.max_tokens)
+            if tool_groups
+            else min(self.config.cloud.max_tokens, 512)
+        )
 
+        router = ModelRouter(self.config)
         if self.injected_model is not None:
             chosen_model: Model = self.injected_model
             route_target = "local"
@@ -194,22 +209,36 @@ class VoiceAssistantLoop:
                 self.injected_model, "model_name", "test-model"
             )
         else:
-            effective_override = (
-                self.model_override
-                if self.force_cloud
-                else await self._get_voice_model_name()
+            needs_local_probe = (
+                self.force_local
+                or not router.cloud_ready()
+                or (self.config.cloud.mode or "").lower() != "always"
             )
-            decision = ModelRouter(self.config).decide(
+            voice_local_name = (
+                await self._get_voice_model_name()
+                if (needs_local_probe and not self.force_cloud)
+                else None
+            )
+            decision = router.decide(
                 cleaned,
                 force_cloud=self.force_cloud,
                 force_local=self.force_local,
-                model_override=effective_override,
+                model_override=self.model_override,
+                voice_local_model=voice_local_name,
                 max_tokens=effective_max_tokens,
+                cloud_max_tokens=cloud_voice_tokens,
                 num_ctx=effective_num_ctx,
             )
             chosen_model = decision.model
             route_target = decision.target
             model_name = decision.model_name
+
+        history_cap = (
+            max(self.config.agent.max_history_messages, 8)
+            if route_target == "cloud"
+            else min(self.config.agent.max_history_messages, 4)
+        )
+        prompt_history = trim_message_history(full_history, max_messages=history_cap)
 
         base_dir = self.config.config_path.parent if self.config.config_path else None
         skills_catalog = SkillCatalog(
@@ -223,49 +252,80 @@ class VoiceAssistantLoop:
             skills=skills_catalog,
             pinned_skill=self.pinned_skill,
         )
-        agent = create_assistant(
-            self.config,
-            model=chosen_model,
-            tool_groups=tool_groups,
-            voice_mode=True,
-        )
         mcp_toolsets = MCPManager(self.config).build_toolsets() if tool_groups else []
 
         use_stream_tts = self.speak_replies and self.config.voice.stream_tts
-        splitter = SentenceStreamSplitter() if use_stream_tts else None
-        speech_q = SpeechQueue(self.tts) if use_stream_tts else None
+
+        async def _stream_with_model(active_model: Model, hist: list) -> tuple[str, list, object]:
+            agent = create_assistant(
+                self.config,
+                model=active_model,
+                tool_groups=tool_groups,
+                voice_mode=True,
+            )
+            splitter = SentenceStreamSplitter() if use_stream_tts else None
+            speech_q = SpeechQueue(self.tts) if use_stream_tts else None
+            chunks: list[str] = []
+            try:
+                async with agent.run_stream(
+                    cleaned,
+                    deps=deps,
+                    message_history=hist,
+                    usage_limits=build_usage_limits(self.config),
+                    toolsets=mcp_toolsets or None,
+                ) as result:
+                    async for delta in result.stream_text(delta=True):
+                        chunks.append(delta)
+                        if self.on_text_delta is not None:
+                            self.on_text_delta(delta)
+                        if splitter is not None and speech_q is not None:
+                            for sentence in splitter.push(delta):
+                                speech_q.enqueue(sentence)
+
+                    if splitter is not None and speech_q is not None:
+                        leftover = splitter.flush()
+                        if leftover:
+                            speech_q.enqueue(leftover)
+
+                    return "".join(chunks), list(result.new_messages()), result.usage
+            finally:
+                if speech_q is not None:
+                    speech_q.finish_and_wait()
 
         started = time.perf_counter()
-        collected: list[str] = []
         try:
-            async with agent.run_stream(
-                cleaned,
-                deps=deps,
-                message_history=prompt_history,
-                usage_limits=build_usage_limits(self.config),
-                toolsets=mcp_toolsets or None,
-            ) as result:
-                async for delta in result.stream_text(delta=True):
-                    collected.append(delta)
-                    if self.on_text_delta is not None:
-                        self.on_text_delta(delta)
-                    if splitter is not None and speech_q is not None:
-                        for sentence in splitter.push(delta):
-                            speech_q.enqueue(sentence)
-
-                if splitter is not None and speech_q is not None:
-                    leftover = splitter.flush()
-                    if leftover:
-                        speech_q.enqueue(leftover)
-
-                new_messages = list(result.new_messages())
-                usage = result.usage
-        finally:
-            if speech_q is not None:
-                speech_q.finish_and_wait()
+            response_text, new_messages, usage = await _stream_with_model(
+                chosen_model, prompt_history
+            )
+        except Exception as cloud_exc:
+            if (
+                route_target == "cloud"
+                and not self.force_cloud
+                and self.config.cloud.fallback_to_local
+                and self.injected_model is None
+            ):
+                self.on_status(
+                    f"Cloud model unavailable ({cloud_exc}); falling back to local Ollama..."
+                )
+                fallback_name = await self._get_voice_model_name()
+                fallback_model = router.build_local_model(
+                    fallback_name,
+                    max_tokens=effective_max_tokens,
+                    num_ctx=effective_num_ctx,
+                )
+                route_target = "local"
+                model_name = fallback_name
+                local_hist = trim_message_history(
+                    full_history,
+                    max_messages=min(self.config.agent.max_history_messages, 4),
+                )
+                response_text, new_messages, usage = await _stream_with_model(
+                    fallback_model, local_hist
+                )
+            else:
+                raise
 
         latency_ms = int((time.perf_counter() - started) * 1000)
-        response_text = "".join(collected)
         all_messages = [*full_history, *new_messages]
 
         sessions.save_messages(self.session_id, all_messages)

@@ -183,6 +183,9 @@ def create_app(
             "agent_name": config.agent.name,
             "local": asdict(local_status),
             "cloud_enabled": config.cloud.enabled and bool(config.cloud.api_key),
+            "cloud_provider": config.cloud.provider,
+            "cloud_model": config.cloud.model,
+            "cloud_mode": config.cloud.mode,
             "db_path": str(database.db_path),
             "skills_count": len(skills),
             "mcp_enabled_count": len(mcp_mgr.enabled_servers()),
@@ -301,7 +304,11 @@ def create_app(
         mcp_toolsets = MCPManager(config).build_toolsets() if tool_groups else []
         prompt_history = trim_message_history(
             history,
-            max_messages=config.agent.max_history_messages,
+            max_messages=(
+                max(config.agent.max_history_messages, 12)
+                if route_target == "cloud"
+                else config.agent.max_history_messages
+            ),
         )
 
         async def event_generator() -> AsyncIterator[str]:

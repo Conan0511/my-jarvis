@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -12,6 +13,21 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from myjarvis.core.config import JarvisConfig
 
 RouteTarget = Literal["local", "cloud"]
+
+_COMPLEX_PROMPT_RE = re.compile(
+    r"\b(explain|analyze|compare|debug|refactor|architect|design|plan|write|create|build|"
+    r"script|code|python|javascript|typescript|sql|algorithm|summarize|research|review|"
+    r"step by step|how does|why does|translate|draft|email|essay|fix|optimize|implement)\b",
+    re.IGNORECASE,
+)
+
+
+def is_complex_prompt(prompt: str) -> bool:
+    """Heuristic for smart cloud escalation when cloud.mode == 'smart'."""
+    cleaned = prompt.strip()
+    if len(cleaned) >= 120 or "\n" in cleaned:
+        return True
+    return bool(_COMPLEX_PROMPT_RE.search(cleaned))
 
 
 @dataclass(slots=True)
@@ -68,15 +84,20 @@ class ModelRouter:
         if not api_key:
             raise RuntimeError(
                 f"Cloud API key is missing. Export {self.config.cloud.api_key_env} "
-                "or run locally without --cloud."
+                "or run `jarvis cloud setup`."
             )
         model_name = model_override or self.config.cloud.model
         provider = OpenAIProvider(
             base_url=self.config.cloud.base_url,
             api_key=api_key,
         )
-        settings = OpenAIChatModelSettings(max_tokens=max_tokens) if max_tokens else None
+        token_cap = max_tokens if max_tokens is not None else self.config.cloud.max_tokens
+        settings = OpenAIChatModelSettings(max_tokens=token_cap) if token_cap else None
         return OpenAIChatModel(model_name, provider=provider, settings=settings)
+
+    def cloud_ready(self) -> bool:
+        """True when cloud mode is enabled and an API key is available."""
+        return bool(self.config.cloud.enabled and self.config.cloud.api_key)
 
     def decide(
         self,
@@ -85,20 +106,26 @@ class ModelRouter:
         force_cloud: bool = False,
         force_local: bool = False,
         model_override: str | None = None,
+        voice_local_model: str | None = None,
         max_tokens: int | None = None,
+        cloud_max_tokens: int | None = None,
         num_ctx: int | None = None,
     ) -> RouteDecision:
         if force_cloud and force_local:
             raise ValueError("Cannot specify both force_cloud and force_local.")
 
+        resolved_cloud_tokens = (
+            cloud_max_tokens if cloud_max_tokens is not None else self.config.cloud.max_tokens
+        )
+
         if force_cloud:
             if not self.config.cloud.enabled and not self.config.cloud.api_key:
                 raise RuntimeError(
                     "Cloud fallback is disabled and no API key is set. "
-                    f"Set [cloud] enabled = true in config.toml and export "
+                    f"Run `jarvis cloud setup` or set [cloud] enabled = true and export "
                     f"{self.config.cloud.api_key_env}."
                 )
-            model = self.build_cloud_model(model_override, max_tokens=max_tokens)
+            model = self.build_cloud_model(model_override, max_tokens=resolved_cloud_tokens)
             return RouteDecision(
                 target="cloud",
                 model_name=model_override or self.config.cloud.model,
@@ -107,34 +134,73 @@ class ModelRouter:
                 model=model,
             )
 
-        if (
-            not force_local
-            and self.config.cloud.enabled
-            and self.config.cloud.api_key
-            and len(prompt) >= self.config.agent.cloud_escalation_chars
-        ):
-            model = self.build_cloud_model(model_override, max_tokens=max_tokens)
-            return RouteDecision(
-                target="cloud",
-                model_name=model_override or self.config.cloud.model,
-                base_url=self.config.cloud.base_url,
-                reason=(
+        if not force_local and self.cloud_ready():
+            mode = (self.config.cloud.mode or "smart").strip().lower()
+            escalate_reason: str | None = None
+            if mode == "always":
+                escalate_reason = f"cloud brain ({self.config.cloud.provider})"
+            elif len(prompt) >= self.config.agent.cloud_escalation_chars:
+                escalate_reason = (
                     f"auto-escalated (prompt length {len(prompt)} >= "
                     f"{self.config.agent.cloud_escalation_chars})"
-                ),
-                model=model,
-            )
+                )
+            elif mode == "smart" and is_complex_prompt(prompt):
+                escalate_reason = f"smart cloud routing ({self.config.cloud.provider})"
 
+            if escalate_reason is not None:
+                model = self.build_cloud_model(model_override, max_tokens=resolved_cloud_tokens)
+                return RouteDecision(
+                    target="cloud",
+                    model_name=model_override or self.config.cloud.model,
+                    base_url=self.config.cloud.base_url,
+                    reason=escalate_reason,
+                    model=model,
+                )
+
+        local_name = model_override or voice_local_model or self.config.local.model
         model = self.build_local_model(
-            model_override, max_tokens=max_tokens, num_ctx=num_ctx
+            local_name, max_tokens=max_tokens, num_ctx=num_ctx
         )
         return RouteDecision(
             target="local",
-            model_name=model_override or self.config.local.model,
+            model_name=local_name,
             base_url=self.config.local.base_url,
             reason="local-first default",
             model=model,
         )
+
+    async def check_cloud_health(self, timeout: float = 10.0) -> tuple[bool, str]:
+        """Verify live cloud API connectivity with a minimal chat completion ping."""
+        api_key = self.config.cloud.api_key
+        if not api_key:
+            return False, f"Missing API key ({self.config.cloud.api_key_env})."
+        base = self.config.cloud.base_url.rstrip("/")
+        url = f"{base}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self.config.cloud.model,
+            "messages": [{"role": "user", "content": "Reply with just: OK"}],
+            "max_tokens": 16,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+                if resp.status_code >= 400:
+                    detail = resp.text[:240].strip()
+                    return False, f"HTTP {resp.status_code}: {detail}"
+                data = resp.json()
+                reply = (
+                    data.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                    .strip()
+                )
+                return True, reply or "OK"
+        except Exception as exc:
+            return False, str(exc)
 
     FAST_VOICE_MODEL_CANDIDATES: tuple[str, ...] = (
         "qwen2.5:1.5b",
