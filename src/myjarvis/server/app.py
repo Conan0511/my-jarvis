@@ -254,14 +254,16 @@ def create_app(
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
                 )
 
-        tool_groups = select_tool_groups(
+        local_groups = select_tool_groups(
             req.prompt,
             tool_mode=config.agent.tool_mode,
             pinned_skill=req.skill,
+            route_target="local",
+            recent_history=history,
         )
         effective_max_tokens = (
             max(config.local.max_tokens, config.tools.tool_max_tokens)
-            if tool_groups
+            if local_groups
             else config.local.max_tokens
         )
 
@@ -285,6 +287,14 @@ def create_app(
             route_target = decision.target
             model_name = decision.model_name
             route_reason = decision.reason
+
+        tool_groups = select_tool_groups(
+            req.prompt,
+            tool_mode=config.agent.tool_mode,
+            pinned_skill=req.skill,
+            route_target=route_target,
+            recent_history=history,
+        )
 
         deps = build_deps(
             config,

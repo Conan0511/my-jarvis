@@ -1294,7 +1294,7 @@ def list_alarms() -> str:
 
 
 def delete_alarm(query: str) -> str:
-    """Delete a matching alarm (by time like '2:00 AM' or by name) from GNOME Clocks."""
+    """Delete a matching alarm (by time like '2:00 AM', by name, or 'all') from GNOME Clocks."""
     cleaned = query.strip()
     if not cleaned:
         return "Please specify which alarm time or name you want to remove."
@@ -1306,8 +1306,19 @@ def delete_alarm(query: str) -> str:
         return f"Could not read GNOME Clocks alarms: {err or 'schema unavailable'}"
 
     alarms = _parse_gnome_clocks_alarms(raw)
-    parsed_time = parse_spoken_time(cleaned)
     low = cleaned.lower()
+
+    if low in {"all", "all alarms", "everything", "all of them"}:
+        if not alarms:
+            return "You have no alarms set in your Clock app."
+        count = len(alarms)
+        w_code, _, w_err = _run_cmd(["gsettings", "set", "org.gnome.clocks", "alarms", "@aa{sv} []"], timeout=3.0)
+        if w_code != 0:
+            return f"Could not clear GNOME Clocks alarms: {w_err}"
+        _reload_gnome_clocks_service()
+        return f"Removed all {count} alarm(s) from your Clock app."
+
+    parsed_time = parse_spoken_time(cleaned)
 
     kept: list[dict] = []
     removed: list[str] = []

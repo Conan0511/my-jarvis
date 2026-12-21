@@ -371,6 +371,15 @@ def test_gnome_clocks_alarm_and_timer_tools_and_fastpath(monkeypatch) -> None:
     r_vol = try_fastpath_command("Please raise the device volume to 80%.", cfg)
     assert r_vol is not None and r_vol.tool_name == "control_volume" and r_vol.response == "vol:set:80"
 
+    # Multi-action regression from trace #50 MUST bypass fast-path so Gemini chains delete + set
+    assert try_fastpath_command("Remove those and set an alarm for 1:45 a.m.", cfg) is None
+    assert try_fastpath_command("Delete those alarms", cfg) is None
+
+    # delete_alarm("all") clears all alarms cleanly
+    r_clear = desktop.delete_alarm("all")
+    assert "Removed all 1 alarm(s)" in r_clear
+    assert desktop._parse_gnome_clocks_alarms(store["alarms"]) == []
+
 
 
 

@@ -13,9 +13,10 @@ from dataclasses import dataclass
 from myjarvis.core.config import JarvisConfig
 from myjarvis.tools import desktop
 
-# Compound/reasoning connectors that indicate the user wants full LLM reasoning, not just a single OS action
+# Compound/reasoning connectors that indicate the user wants full LLM reasoning or multi-step tools
 _COMPOUND_RE = re.compile(
-    r"\b(and then|after that|explain|why|summarize|write|create|write code|generate code|compare|analyze|tell me why)\b",
+    r"\b(and then|after that|explain|why|summarize|write|create|write code|generate code|compare|analyze|tell me why)\b"
+    r"|\band\s+(?:set|add|create|open|launch|play|delete|remove|cancel|clear|turn|raise|lower|check|show|list|take|lock|send|copy|find|search|remind)\b",
     re.IGNORECASE,
 )
 
@@ -133,7 +134,7 @@ _LIST_ALARMS_RE = re.compile(
 )
 
 _DELETE_ALARM_RE = re.compile(
-    r"^(?:delete|remove|cancel|clear)\s+(?:my\s+|the\s+)?(?:alarm\s+(?:for|at|named|called)\s+)?(.+?)(?:\s+alarm)?[.!?]*$",
+    r"^(?:delete|remove|cancel|clear)\s+(?:my\s+|the\s+)?(?:alarms?\s+(?:for|at|named|called)\s+)?(.+?)(?:\s+alarms?)?[.!?]*$",
     re.IGNORECASE,
 )
 
@@ -349,7 +350,7 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
         )
     if "alarm" in text.lower() and (m := _DELETE_ALARM_RE.match(text)):
         target_alarm = m.group(1).strip()
-        if target_alarm:
+        if target_alarm and target_alarm.lower() not in {"those", "them", "it", "that", "these", "one"}:
             return FastPathResult(
                 tool_name="delete_alarm",
                 tool_args={"query": target_alarm},

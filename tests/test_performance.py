@@ -35,6 +35,15 @@ def test_select_tool_groups_avoids_tools_on_casual_prompts() -> None:
     assert len(select_tool_groups("Hi", tool_mode="auto", pinned_skill="code-reviewer")) == len(
         ALL_TOOL_GROUPS
     )
+    # Cloud route ALWAYS receives full toolset so short follow-ups ("Please set one.") never lose tools
+    assert select_tool_groups("Please set one.", tool_mode="auto", route_target="cloud") == set(
+        ALL_TOOL_GROUPS
+    )
+    # Local follow-up inherits prior turn's tool group
+    prev_hist = [ModelRequest(parts=[UserPromptPart(content="I didn't see any 2:00 AM alarm")])]
+    assert "desktop_clock" in select_tool_groups(
+        "Please set one.", tool_mode="auto", route_target="local", recent_history=prev_hist
+    )
 
 
 def test_trim_message_history_keeps_clean_turn_boundary() -> None:

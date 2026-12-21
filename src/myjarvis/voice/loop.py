@@ -181,24 +181,6 @@ class VoiceAssistantLoop:
                     model_name="fastpath",
                 )
 
-        tool_groups = select_tool_groups(
-            cleaned,
-            tool_mode=self.config.agent.tool_mode,
-            pinned_skill=self.pinned_skill,
-        )
-        # Adaptive token & context budget: never truncate write_file / tool-call JSON payloads!
-        effective_max_tokens = (
-            max(self.config.voice.max_tokens, self.config.tools.tool_max_tokens)
-            if tool_groups
-            else self.config.voice.max_tokens
-        )
-        effective_num_ctx = max(self.config.voice.num_ctx, 2048) if tool_groups else self.config.voice.num_ctx
-        cloud_voice_tokens = (
-            max(512, self.config.cloud.max_tokens)
-            if tool_groups
-            else min(self.config.cloud.max_tokens, 512)
-        )
-
         router = ModelRouter(self.config)
         if self.injected_model is not None:
             chosen_model: Model = self.injected_model
@@ -206,7 +188,39 @@ class VoiceAssistantLoop:
             model_name = self.model_override or getattr(
                 self.injected_model, "model_name", "test-model"
             )
+            tool_groups = select_tool_groups(
+                cleaned,
+                tool_mode=self.config.agent.tool_mode,
+                pinned_skill=self.pinned_skill,
+                route_target="local",
+                recent_history=full_history,
+            )
+            effective_max_tokens = (
+                max(self.config.voice.max_tokens, self.config.tools.tool_max_tokens)
+                if tool_groups
+                else self.config.voice.max_tokens
+            )
+            effective_num_ctx = (
+                max(self.config.voice.num_ctx, 2048) if tool_groups else self.config.voice.num_ctx
+            )
         else:
+            local_groups = select_tool_groups(
+                cleaned,
+                tool_mode=self.config.agent.tool_mode,
+                pinned_skill=self.pinned_skill,
+                route_target="local",
+                recent_history=full_history,
+            )
+            effective_max_tokens = (
+                max(self.config.voice.max_tokens, self.config.tools.tool_max_tokens)
+                if local_groups
+                else self.config.voice.max_tokens
+            )
+            effective_num_ctx = (
+                max(self.config.voice.num_ctx, 2048) if local_groups else self.config.voice.num_ctx
+            )
+            cloud_voice_tokens = max(512, self.config.cloud.max_tokens)
+
             needs_local_probe = (
                 self.force_local
                 or not router.cloud_ready()
@@ -230,6 +244,13 @@ class VoiceAssistantLoop:
             chosen_model = decision.model
             route_target = decision.target
             model_name = decision.model_name
+            tool_groups = select_tool_groups(
+                cleaned,
+                tool_mode=self.config.agent.tool_mode,
+                pinned_skill=self.pinned_skill,
+                route_target=route_target,
+                recent_history=full_history,
+            )
 
         history_cap = (
             max(self.config.agent.max_history_messages, 8)

@@ -109,24 +109,45 @@ def select_tool_groups(
     *,
     tool_mode: str = "auto",
     pinned_skill: str | None = None,
+    route_target: str = "local",
+    recent_history: list[ModelMessage] | None = None,
 ) -> set[str]:
     """
-    Pick only the tool groups relevant to `prompt` to keep local CPU prompt prefill fast.
+    Pick the tool groups relevant to `prompt`.
 
     - `tool_mode == "none"` -> empty set (0 tool schemas sent)
     - `tool_mode == "all"` or pinned skill active -> all tool groups
-    - `tool_mode == "auto"` -> only matching groups (0 for casual chat/Q&A!)
+    - `route_target == "cloud"` -> all tool groups (cloud GPUs handle full schemas in +10ms,
+      preventing "No tools available" errors on short follow-ups like "Please set one.")
+    - `tool_mode == "auto"` on local CPU -> only matching groups (inheriting from the previous
+      turn if `prompt` is a short follow-up), keeping CPU prompt prefill fast.
     """
     mode = tool_mode.strip().lower()
     if mode == "none":
         return set()
-    if mode == "all" or pinned_skill:
+    if mode == "all" or pinned_skill or route_target == "cloud":
         return set(ALL_TOOL_GROUPS)
 
     matched: set[str] = set()
     for group, pattern in _GROUP_PATTERNS.items():
         if pattern.search(prompt):
             matched.add(group)
+
+    # Short follow-up on local CPU (e.g. "Please set one.", "Yes, delete those.") -> inherit
+    # relevant tool groups from the immediately preceding user message.
+    if not matched and recent_history and len(prompt.strip()) <= 60:
+        for msg in reversed(recent_history[-4:]):
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    content = getattr(part, "content", None)
+                    if isinstance(content, str) and content.strip():
+                        for group, pattern in _GROUP_PATTERNS.items():
+                            if pattern.search(content):
+                                matched.add(group)
+                        break
+            if matched:
+                break
+
     return matched
 
 
@@ -546,13 +567,13 @@ def create_assistant(
             @agent.tool
             def set_alarm(
                 ctx: RunContext[AgentDeps],
-                time_str: str,
+                time: str,
                 label: str = "",
                 days: list[str] | None = None,
             ) -> str:
-                """Set and enable a real alarm in the laptop's GNOME Clocks app (e.g. time_str='2:00 AM', label='Wake up', days=['Monday','Tuesday'])."""
+                """Set and enable a real alarm in the laptop's GNOME Clocks app (e.g. time='2:00 AM', label='Wake up', days=['Monday','Tuesday'])."""
                 del ctx
-                return _desktop.set_alarm(time_str, label=label, days=days)
+                return _desktop.set_alarm(time, label=label, days=days)
 
             @agent.tool
             def list_alarms(ctx: RunContext[AgentDeps]) -> str:
@@ -562,19 +583,19 @@ def create_assistant(
 
             @agent.tool
             def delete_alarm(ctx: RunContext[AgentDeps], query: str) -> str:
-                """Remove a matching alarm by time (e.g. '2:00 AM') or name from GNOME Clocks."""
+                """Remove a matching alarm by time (e.g. '2:00 AM'), by name, or 'all' to clear all alarms from GNOME Clocks."""
                 del ctx
                 return _desktop.delete_alarm(query)
 
             @agent.tool
             def set_timer(
                 ctx: RunContext[AgentDeps],
-                duration_str: str,
+                duration: str,
                 label: str = "Timer",
             ) -> str:
-                """Start a real background countdown timer with desktop alert & chime (e.g. duration_str='10 minutes', label='Stretch')."""
+                """Start a real background countdown timer with desktop alert & chime (e.g. duration='10 minutes', label='Stretch')."""
                 del ctx
-                return _desktop.set_timer(duration_str, label=label)
+                return _desktop.set_timer(duration, label=label)
 
         if "desktop_misc" in active_groups:
 

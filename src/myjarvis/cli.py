@@ -151,15 +151,17 @@ async def _run_turn(
             return all_messages, trace_id
 
     effective_tool_mode = tool_mode or cfg.agent.tool_mode
-    tool_groups = select_tool_groups(
+    local_groups = select_tool_groups(
         prompt,
         tool_mode=effective_tool_mode,
         pinned_skill=pinned_skill,
+        route_target="local",
+        recent_history=full_history,
     )
     router = ModelRouter(cfg)
     effective_max_tokens = (
         max(cfg.local.max_tokens, cfg.tools.tool_max_tokens)
-        if tool_groups
+        if local_groups
         else cfg.local.max_tokens
     )
     decision = router.decide(
@@ -168,6 +170,13 @@ async def _run_turn(
         force_local=force_local,
         model_override=model_override,
         max_tokens=effective_max_tokens,
+    )
+    tool_groups = select_tool_groups(
+        prompt,
+        tool_mode=effective_tool_mode,
+        pinned_skill=pinned_skill,
+        route_target=decision.target,
+        recent_history=full_history,
     )
 
     mcp_toolsets = MCPManager(cfg).build_toolsets() if tool_groups else []
