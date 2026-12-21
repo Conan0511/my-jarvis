@@ -33,6 +33,7 @@ voice = [
     "faster-whisper>=1.1.0",
     "piper-tts>=1.2.0",
     "onnxruntime>=1.20.0",
+    "edge-tts>=7.0.0",
 ]
 dev = [
     "pytest>=8.3.0",

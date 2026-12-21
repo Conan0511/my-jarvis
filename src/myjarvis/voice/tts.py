@@ -1,7 +1,8 @@
-"""Offline text-to-speech via piper-tts with OS fallback (spd-say / espeak-ng)."""
+"""Text-to-speech via natural neural Edge TTS (British accent) with offline Piper & OS fallback."""
 
 from __future__ import annotations
 
+import asyncio
 import io
 import queue
 import re
@@ -10,11 +11,14 @@ import subprocess
 import threading
 import wave
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import httpx
 
 from myjarvis.voice.audio import AudioPlayer
+
+if TYPE_CHECKING:
+    from myjarvis.core.config import JarvisConfig
 
 CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
@@ -145,36 +149,106 @@ async def download_piper_voice(voice_name: str, voices_dir: Path) -> Path:
     return onnx_path
 
 
+def _edge_tts_available() -> bool:
+    try:
+        import edge_tts  # noqa: F401
+
+        return bool(shutil.which("ffmpeg"))
+    except Exception:
+        return False
+
+
+def _mp3_bytes_to_wav_bytes(mp3_bytes: bytes) -> bytes:
+    """Convert MP3 audio bytes to WAV via ffmpeg so AudioPlayer plays it cleanly on PipeWire."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required to decode Edge TTS MP3 audio.")
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "wav",
+            "pipe:1",
+        ],
+        input=mp3_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip() or "ffmpeg decode failed")
+    return proc.stdout
+
+
+def _synthesize_edge_tts_wav(text: str, *, voice: str = "en-GB-RyanNeural") -> bytes:
+    """Synthesize natural human-sounding neural speech via edge-tts and return WAV bytes."""
+    import edge_tts
+
+    async def _collect() -> bytes:
+        comm = edge_tts.Communicate(text, voice=voice)
+        chunks: list[bytes] = []
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio" and chunk.get("data"):
+                chunks.append(chunk["data"])
+        return b"".join(chunks)
+
+    # Always run in a dedicated event loop (safe when called from SpeechQueue worker threads)
+    mp3_bytes = asyncio.run(_collect())
+    if not mp3_bytes:
+        raise RuntimeError("Edge TTS returned empty audio.")
+    return _mp3_bytes_to_wav_bytes(mp3_bytes)
+
+
 class LocalTTS:
-    """Speaks text locally using Piper neural TTS, falling back to OS spd-say/espeak-ng."""
+    """Speaks text using natural neural Edge TTS (British voice) with offline Piper & OS fallback."""
 
     def __init__(
         self,
         *,
-        piper_voice: str = "en_US-lessac-medium",
+        piper_voice: str = "en_GB-alan-medium",
         voices_dir: Path | None = None,
         player: AudioPlayer | None = None,
+        tts_backend: str = "auto",
+        edge_voice: str = "en-GB-RyanNeural",
     ) -> None:
         self.piper_voice = piper_voice
         self.voices_dir = (voices_dir or (Path.home() / ".myjarvis" / "voices")).expanduser().resolve()
         self.player = player or AudioPlayer()
+        self.tts_backend = (tts_backend or "auto").strip().lower()
+        self.edge_voice = edge_voice
         self._piper = None
+
+    def _has_local_piper(self) -> bool:
+        onnx_path, _ = piper_voice_paths(self.voices_dir, self.piper_voice)
+        if not onnx_path.is_file():
+            return False
+        try:
+            import piper_tts  # noqa: F401
+
+            return True
+        except ImportError:
+            try:
+                import piper  # noqa: F401
+
+                return True
+            except ImportError:
+                return False
 
     @property
     def active_backend(self) -> str:
-        onnx_path, _ = piper_voice_paths(self.voices_dir, self.piper_voice)
-        if onnx_path.is_file():
-            try:
-                import piper_tts  # noqa: F401
-
-                return f"piper ({self.piper_voice})"
-            except ImportError:
-                try:
-                    import piper  # noqa: F401
-
-                    return f"piper ({self.piper_voice})"
-                except ImportError:
-                    pass
+        has_piper = self._has_local_piper()
+        if self.tts_backend in {"auto", "edge"} and _edge_tts_available():
+            if has_piper:
+                return f"edge-tts ({self.edge_voice}) + offline piper ({self.piper_voice})"
+            return f"edge-tts ({self.edge_voice})"
+        if has_piper:
+            return f"piper ({self.piper_voice})"
         if shutil.which("espeak-ng"):
             return "espeak-ng"
         if shutil.which("spd-say"):
@@ -203,6 +277,15 @@ class LocalTTS:
         if not spoken:
             return
 
+        if self.tts_backend in {"auto", "edge"} and _edge_tts_available():
+            try:
+                wav_bytes = _synthesize_edge_tts_wav(spoken, voice=self.edge_voice)
+                self.player.play_wav(wav_bytes)
+                return
+            except Exception:
+                # Seamlessly fall back to offline British Piper when offline or rate-limited
+                pass
+
         onnx_path, _ = piper_voice_paths(self.voices_dir, self.piper_voice)
         if onnx_path.is_file():
             try:
@@ -226,3 +309,14 @@ class LocalTTS:
                     stderr=subprocess.DEVNULL,
                 )
                 return
+
+
+def build_tts(config: JarvisConfig, *, player: AudioPlayer | None = None) -> LocalTTS:
+    """Build the configured TTS engine (natural British Edge neural + offline Piper fallback)."""
+    return LocalTTS(
+        piper_voice=config.voice.piper_voice,
+        voices_dir=config.voice.resolved_voices_dir(),
+        player=player,
+        tts_backend=config.voice.tts_backend,
+        edge_voice=config.voice.edge_voice,
+    )

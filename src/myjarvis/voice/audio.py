@@ -239,8 +239,8 @@ def capture_utterance_from_frames(
         start_thresh = silence_threshold
         end_thresh = silence_threshold
         if adaptive and noise_floor is not None:
-            start_thresh = max(silence_threshold, noise_floor * 1.9 + 0.015)
-            end_thresh = max(silence_threshold, noise_floor * 1.45 + 0.008)
+            start_thresh = max(silence_threshold, noise_floor * 1.45 + 0.008)
+            end_thresh = max(silence_threshold, noise_floor * 1.22 + 0.005)
 
         if not speaking:
             if energy >= start_thresh:
@@ -375,6 +375,7 @@ class AudioRecorder:
         silence_duration_s: float = 2.0,
         max_record_s: float = 20.0,
         wait_for_speech_s: float | None = 8.0,
+        pre_roll_ms: int = 500,
         adaptive: bool = True,
         calibration_frames: int = 3,
     ) -> bytes:
@@ -385,6 +386,7 @@ class AudioRecorder:
             silence_duration_s=silence_duration_s,
             max_record_s=max_record_s,
             wait_for_speech_s=wait_for_speech_s,
+            pre_roll_ms=pre_roll_ms,
             adaptive=adaptive,
             calibration_frames=calibration_frames,
         )

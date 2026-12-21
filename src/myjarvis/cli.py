@@ -57,7 +57,7 @@ from myjarvis.voice.audio import (
 )
 from myjarvis.voice.loop import VoiceAssistantLoop
 from myjarvis.voice.stt import build_stt
-from myjarvis.voice.tts import LocalTTS, download_piper_voice
+from myjarvis.voice.tts import build_tts, download_piper_voice
 
 app = typer.Typer(
     name="jarvis",
@@ -1182,10 +1182,7 @@ def voice(
     hold_key = key or cfg.voice.hold_key
     db = _open_db(cfg)
     backends = detect_audio_backends()
-    tts = LocalTTS(
-        piper_voice=cfg.voice.piper_voice,
-        voices_dir=cfg.voice.resolved_voices_dir(),
-    )
+    tts = build_tts(cfg)
 
     def _on_transcript(text: str) -> None:
         console.print(f"\n[bold cyan]you>[/bold cyan] {text}")
@@ -1266,10 +1263,7 @@ def speak(
 ) -> None:
     """Speak text aloud using your configured local TTS engine (Piper or OS fallback)."""
     cfg = load_config(config_path)
-    tts = LocalTTS(
-        piper_voice=cfg.voice.piper_voice,
-        voices_dir=cfg.voice.resolved_voices_dir(),
-    )
+    tts = build_tts(cfg)
     console.print(f"[dim]Speaking via {tts.active_backend}...[/dim]")
     tts.speak(text)
 

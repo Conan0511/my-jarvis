@@ -93,6 +93,7 @@ class LocalWhisperSTT:
         language: str | None = "en",
         beam_size: int = 3,
         cpu_threads: int | None = None,
+        initial_prompt: str | None = None,
     ) -> None:
         self.model_name = model_name
         self.compute_type = compute_type
@@ -100,6 +101,7 @@ class LocalWhisperSTT:
         self.language = language
         self.beam_size = beam_size
         self.cpu_threads = cpu_threads or (os.cpu_count() or 4)
+        self.initial_prompt = initial_prompt if initial_prompt is not None else self.DEFAULT_INITIAL_PROMPT
         self.label = f"local faster-whisper ({model_name})"
         self._model = None
 
@@ -139,7 +141,7 @@ class LocalWhisperSTT:
             "beam_size": self.beam_size,
             "vad_filter": use_vad,
             "condition_on_previous_text": False,
-            "initial_prompt": self.DEFAULT_INITIAL_PROMPT,
+            "initial_prompt": self.initial_prompt,
         }
         if self.language:
             kwargs["language"] = self.language

@@ -500,6 +500,49 @@ def test_adaptive_vad_stops_after_2s_silence_even_with_noisy_room_floor() -> Non
     assert only_hum == b""
 
 
+def test_british_tts_edge_primary_with_offline_piper_fallback_and_phonetic_wake(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from myjarvis.voice import tts as tts_mod
+
+    # 1. Expanded phonetic wake-word matching catches common Whisper mishearings
+    assert extract_wake_command("Hey Jervis, check battery") == (True, "check battery")
+    assert extract_wake_command("Hey Garvis play music") == (True, "play music")
+    assert extract_wake_command("Hello Jarvis, what time is it?") == (True, "what time is it?")
+
+    # 2. Edge British TTS primary -> plays WAV via player
+    played: list[bytes] = []
+
+    class _FakePlayer:
+        def play_wav(self, wav_bytes: bytes) -> None:
+            played.append(wav_bytes)
+
+    monkeypatch.setattr(tts_mod, "_edge_tts_available", lambda: True)
+    monkeypatch.setattr(tts_mod, "_synthesize_edge_tts_wav", lambda text, voice="": b"RIFF_EDGE_" + voice.encode())
+    engine = tts_mod.LocalTTS(
+        piper_voice="en_GB-alan-medium",
+        voices_dir=tmp_path,
+        player=_FakePlayer(),
+        tts_backend="auto",
+        edge_voice="en-GB-RyanNeural",
+    )
+    assert "en-GB-RyanNeural" in engine.active_backend
+    engine.speak("Good morning, sir.")
+    assert played[-1] == b"RIFF_EDGE_en-GB-RyanNeural"
+
+    # 3. When offline (Edge raises), falls back seamlessly to local British Piper
+    (tmp_path / "en_GB-alan-medium.onnx").write_bytes(b"fake-onnx")
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(tts_mod, "_synthesize_edge_tts_wav", _boom)
+    monkeypatch.setattr(engine, "_synthesize_piper_wav", lambda _t: b"RIFF_PIPER_GB")
+    engine.speak("Right away, sir.")
+    assert played[-1] == b"RIFF_PIPER_GB"
+
+
+
 
 
 

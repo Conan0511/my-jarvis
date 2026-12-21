@@ -15,12 +15,18 @@ def _build_wake_patterns(wake_word: str) -> list[re.Pattern[str]]:
             [
                 "hey jarvas",
                 "hey jarvus",
+                "hey jervis",
+                "hey garvis",
+                "hey service",
+                "a jarvis",
                 "ok jarvis",
                 "okay jarvis",
                 "hi jarvis",
+                "hello jarvis",
                 "jarvis",
                 "jarvas",
                 "jarvus",
+                "jervis",
             ]
         )
     # Match longest phrases first so "hey jarvis" strips fully before "jarvis"

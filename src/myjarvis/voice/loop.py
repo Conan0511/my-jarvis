@@ -34,6 +34,7 @@ from myjarvis.voice.tts import (
     SentenceStreamSplitter,
     SpeechQueue,
     TextToSpeech,
+    build_tts,
 )
 from myjarvis.voice.wakeword import extract_wake_command
 
@@ -87,7 +88,9 @@ class VoiceAssistantLoop:
         self.recorder = recorder or AudioRecorder(sample_rate=config.voice.sample_rate)
         self.player = player or AudioPlayer()
         self.stt: SpeechToText = stt or build_stt(config)
-        # Dedicated local-only wake gate so continuous ambient listening NEVER burns cloud API quota
+        # Dedicated local-only wake gate with laser-focused wake prompt (0 cloud calls while idle)
+        wake_phrase_hint = config.voice.wake_word.replace("_", " ").title()
+        wake_prompt = f"{wake_phrase_hint}. Jarvis. Okay Jarvis. Hi Jarvis."
         if stt is not None:
             self.wake_stt: SpeechToText = stt
         elif isinstance(self.stt, HybridSTT):
@@ -96,14 +99,11 @@ class VoiceAssistantLoop:
                 compute_type=config.voice.whisper_compute_type,
                 language=config.voice.whisper_language or None,
                 beam_size=1,
+                initial_prompt=wake_prompt,
             )
         else:
             self.wake_stt = self.stt
-        self.tts: TextToSpeech = tts or LocalTTS(
-            piper_voice=config.voice.piper_voice,
-            voices_dir=config.voice.resolved_voices_dir(),
-            player=self.player,
-        )
+        self.tts: TextToSpeech = tts or build_tts(config, player=self.player)
         self.on_status = on_status or (lambda _msg: None)
         self.on_transcript = on_transcript
         self.on_text_delta = on_text_delta
@@ -397,21 +397,25 @@ class VoiceAssistantLoop:
         wait_for_speech_s: float | None = 8.0,
         silence_duration_s: float | None = None,
         max_record_s: float | None = None,
+        calibration_frames: int = 3,
     ) -> bytes:
-        return self.recorder.record_utterance(
-            silence_threshold=self.config.voice.silence_threshold,
-            silence_duration_s=(
+        kwargs: dict = {
+            "silence_threshold": self.config.voice.silence_threshold,
+            "silence_duration_s": (
                 silence_duration_s
                 if silence_duration_s is not None
                 else self.config.voice.silence_duration_seconds
             ),
-            max_record_s=(
+            "max_record_s": (
                 max_record_s
                 if max_record_s is not None
                 else self.config.voice.max_record_seconds
             ),
-            wait_for_speech_s=wait_for_speech_s,
-        )
+            "wait_for_speech_s": wait_for_speech_s,
+        }
+        if isinstance(self.recorder, AudioRecorder):
+            kwargs["calibration_frames"] = calibration_frames
+        return self.recorder.record_utterance(**kwargs)
 
     def _capture_and_transcribe(
         self,
@@ -419,12 +423,14 @@ class VoiceAssistantLoop:
         wait_for_speech_s: float | None = 8.0,
         silence_duration_s: float | None = None,
         max_record_s: float | None = None,
+        calibration_frames: int = 3,
         stt_backend: SpeechToText | None = None,
     ) -> str:
         pcm = self._capture_pcm(
             wait_for_speech_s=wait_for_speech_s,
             silence_duration_s=silence_duration_s,
             max_record_s=max_record_s,
+            calibration_frames=calibration_frames,
         )
         if not pcm:
             return ""
@@ -554,12 +560,13 @@ class VoiceAssistantLoop:
                         )
                         command = refined_cmd or refined
             else:
-                # Stage 2 (two-step): Listen for the spoken command (stops cleanly after 2.0s silence)
+                # Stage 2 (two-step): Listen immediately (minimal 100ms cal) and stop cleanly after 2.0s silence
                 self.on_status("Wake word detected! Listening for your command...")
                 command = self._capture_and_transcribe(
                     wait_for_speech_s=8.0,
                     silence_duration_s=self.config.voice.silence_duration_seconds,
                     max_record_s=self.config.voice.max_record_seconds,
+                    calibration_frames=1,
                     stt_backend=self.stt,
                 )
                 if not command:

@@ -195,12 +195,14 @@ class VoiceConfig(BaseModel):
     whisper_compute_type: str = "int8"
     whisper_language: str = "en"
     whisper_beam_size: int = Field(default=3, ge=1, le=5)
-    piper_voice: str = "en_US-lessac-medium"
+    tts_backend: str = "auto"  # "auto" (natural Edge neural + offline Piper fallback) | "edge" | "piper"
+    edge_voice: str = "en-GB-RyanNeural"
+    piper_voice: str = "en_GB-alan-medium"
     voices_dir: str = "~/.myjarvis/voices"
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
     silence_threshold: float = Field(default=0.015, ge=0.001, le=0.5)
     silence_duration_seconds: float = Field(default=2.0, ge=0.3, le=10.0)
-    wake_silence_duration_seconds: float = Field(default=1.4, ge=0.3, le=10.0)
+    wake_silence_duration_seconds: float = Field(default=1.0, ge=0.3, le=10.0)
     wake_max_record_seconds: float = Field(default=8.0, ge=2.0, le=30.0)
     follow_up_window_seconds: float = Field(default=6.0, ge=0.0, le=30.0)
     max_record_seconds: float = Field(default=15.0, ge=2.0, le=120.0)
