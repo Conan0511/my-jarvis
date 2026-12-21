@@ -199,7 +199,10 @@ class VoiceConfig(BaseModel):
     voices_dir: str = "~/.myjarvis/voices"
     sample_rate: int = Field(default=16000, ge=8000, le=48000)
     silence_threshold: float = Field(default=0.015, ge=0.001, le=0.5)
-    silence_duration_seconds: float = Field(default=0.85, ge=0.3, le=10.0)
+    silence_duration_seconds: float = Field(default=2.0, ge=0.3, le=10.0)
+    wake_silence_duration_seconds: float = Field(default=1.4, ge=0.3, le=10.0)
+    wake_max_record_seconds: float = Field(default=8.0, ge=2.0, le=30.0)
+    follow_up_window_seconds: float = Field(default=6.0, ge=0.0, le=30.0)
     max_record_seconds: float = Field(default=15.0, ge=2.0, le=120.0)
     max_tokens: int = Field(default=96, ge=32, le=2048)
     num_ctx: int = Field(default=1024, ge=512, le=8192)

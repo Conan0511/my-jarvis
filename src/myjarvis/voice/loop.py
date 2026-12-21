@@ -108,6 +108,7 @@ class VoiceAssistantLoop:
         self.on_transcript = on_transcript
         self.on_text_delta = on_text_delta
         self._resolved_voice_model: str | None = None
+        self._in_followup_window: bool = False
 
     async def _get_voice_model_name(self) -> str:
         if self._resolved_voice_model is None:
@@ -390,11 +391,25 @@ class VoiceAssistantLoop:
             model_name=str(model_name),
         )
 
-    def _capture_pcm(self, *, wait_for_speech_s: float | None = 8.0) -> bytes:
+    def _capture_pcm(
+        self,
+        *,
+        wait_for_speech_s: float | None = 8.0,
+        silence_duration_s: float | None = None,
+        max_record_s: float | None = None,
+    ) -> bytes:
         return self.recorder.record_utterance(
             silence_threshold=self.config.voice.silence_threshold,
-            silence_duration_s=self.config.voice.silence_duration_seconds,
-            max_record_s=self.config.voice.max_record_seconds,
+            silence_duration_s=(
+                silence_duration_s
+                if silence_duration_s is not None
+                else self.config.voice.silence_duration_seconds
+            ),
+            max_record_s=(
+                max_record_s
+                if max_record_s is not None
+                else self.config.voice.max_record_seconds
+            ),
             wait_for_speech_s=wait_for_speech_s,
         )
 
@@ -402,9 +417,15 @@ class VoiceAssistantLoop:
         self,
         *,
         wait_for_speech_s: float | None = 8.0,
+        silence_duration_s: float | None = None,
+        max_record_s: float | None = None,
         stt_backend: SpeechToText | None = None,
     ) -> str:
-        pcm = self._capture_pcm(wait_for_speech_s=wait_for_speech_s)
+        pcm = self._capture_pcm(
+            wait_for_speech_s=wait_for_speech_s,
+            silence_duration_s=silence_duration_s,
+            max_record_s=max_record_s,
+        )
         if not pcm:
             return ""
         engine = stt_backend or self.stt
@@ -468,10 +489,40 @@ class VoiceAssistantLoop:
     async def listen_once(self, *, require_wake_word: bool = False) -> VoiceTurnResult | None:
         """Capture one voice utterance (optionally gated by local-only wake phrase) and respond."""
         if require_wake_word:
+            # Brief hands-free conversational follow-up window right after Jarvis replies
+            if self._in_followup_window and self.config.voice.follow_up_window_seconds > 0:
+                self._in_followup_window = False
+                self.on_status(
+                    f"Listening for follow-up ({self.config.voice.follow_up_window_seconds:.0f}s)..."
+                )
+                followup_pcm = self._capture_pcm(
+                    wait_for_speech_s=self.config.voice.follow_up_window_seconds,
+                    silence_duration_s=self.config.voice.silence_duration_seconds,
+                    max_record_s=self.config.voice.max_record_seconds,
+                )
+                if followup_pcm:
+                    followup_text = self.stt.transcribe_pcm16(
+                        followup_pcm, sample_rate=self.config.voice.sample_rate
+                    )
+                    if followup_text:
+                        _, stripped = extract_wake_command(
+                            followup_text, wake_word=self.config.voice.wake_word
+                        )
+                        cmd = stripped or followup_text
+                        result = await self.process_text_turn(cmd)
+                        if self.speak_replies:
+                            time.sleep(0.45)
+                        self._in_followup_window = result.response.strip().endswith("?")
+                        return result
+
             self.on_status(
                 f"Listening hands-free for '{self.config.voice.wake_word.replace('_', ' ')}'..."
             )
-            wake_pcm = self._capture_pcm(wait_for_speech_s=None)
+            wake_pcm = self._capture_pcm(
+                wait_for_speech_s=None,
+                silence_duration_s=self.config.voice.wake_silence_duration_seconds,
+                max_record_s=self.config.voice.wake_max_record_seconds,
+            )
             if not wake_pcm:
                 return None
 
@@ -503,9 +554,14 @@ class VoiceAssistantLoop:
                         )
                         command = refined_cmd or refined
             else:
-                # Stage 2 (two-step): Listen for the spoken command and transcribe with high-accuracy STT
+                # Stage 2 (two-step): Listen for the spoken command (stops cleanly after 2.0s silence)
                 self.on_status("Wake word detected! Listening for your command...")
-                command = self._capture_and_transcribe(wait_for_speech_s=8.0, stt_backend=self.stt)
+                command = self._capture_and_transcribe(
+                    wait_for_speech_s=8.0,
+                    silence_duration_s=self.config.voice.silence_duration_seconds,
+                    max_record_s=self.config.voice.max_record_seconds,
+                    stt_backend=self.stt,
+                )
                 if not command:
                     self.on_status("No command heard after wake word.")
                     return None
@@ -514,6 +570,8 @@ class VoiceAssistantLoop:
             # Brief echo guard so the mic doesn't immediately re-trigger on trailing speaker audio
             if self.speak_replies:
                 time.sleep(0.45)
+            # Stay open for a direct follow-up without needing "Hey Jarvis" if she asked a question
+            self._in_followup_window = result.response.strip().endswith("?")
             return result
 
         self.on_status("Listening... speak now.")

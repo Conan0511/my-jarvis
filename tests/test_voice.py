@@ -465,6 +465,42 @@ def test_voice_service_unit_handles_spaces_in_working_directory() -> None:
     assert 'ExecStart="/home/user/Coding Projects/my-jarvis/.venv/bin/jarvis" voice --mode wake' in unit
 
 
+def test_adaptive_vad_stops_after_2s_silence_even_with_noisy_room_floor() -> None:
+    # Simulate real laptop room ambient hum (~0.036 RMS, well above 0.015 fixed threshold!)
+    ambient = _make_pcm_frame(1200)  # RMS ~0.0366
+    speech = _make_pcm_frame(6500)   # RMS ~0.198
+
+    # 3 calibration ambient frames + 3 idle ambient + 5 speech (0.5s) + 40 trailing ambient (4.0s)
+    stream = [ambient] * 6 + [speech] * 5 + [ambient] * 40
+    captured = capture_utterance_from_frames(
+        stream,
+        frame_ms=100,
+        silence_threshold=0.015,
+        silence_duration_s=2.0,
+        max_record_s=15.0,
+        wait_for_speech_s=5.0,
+        pre_roll_ms=300,
+        adaptive=True,
+        calibration_frames=3,
+    )
+    frame_len = len(ambient)
+    # Expect: 3 pre-roll + 5 speech + 20 trailing silence (2.0s) = 28 frames (2.8s), NOT 150 frames (15s)!
+    assert len(captured) == 28 * frame_len
+
+    # Pure ambient room hum (no speech) MUST return empty instead of false-triggering
+    only_hum = capture_utterance_from_frames(
+        [ambient] * 30,
+        frame_ms=100,
+        silence_threshold=0.015,
+        silence_duration_s=2.0,
+        wait_for_speech_s=1.0,
+        adaptive=True,
+        calibration_frames=3,
+    )
+    assert only_hum == b""
+
+
+
 
 
 

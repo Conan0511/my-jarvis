@@ -187,17 +187,20 @@ def capture_utterance_from_frames(
     *,
     frame_ms: int = 100,
     silence_threshold: float = 0.015,
-    silence_duration_s: float = 1.4,
+    silence_duration_s: float = 2.0,
     max_record_s: float = 20.0,
     wait_for_speech_s: float | None = 8.0,
     pre_roll_ms: int = 300,
+    adaptive: bool = False,
+    calibration_frames: int = 0,
 ) -> bytes:
     """
     Energy-based VAD state machine over fixed-size PCM16 frames.
 
-    Waits for speech above `silence_threshold`, preserves `pre_roll_ms` leading audio,
-    then stops once `silence_duration_s` of quiet passes or `max_record_s` is reached.
-    Returns empty bytes if no speech occurs within `wait_for_speech_s`.
+    When `adaptive=True`, tracks the room's ambient noise floor (optionally calibrating
+    on the first `calibration_frames` frames) so fan/background hum above `silence_threshold`
+    never traps recording until `max_record_s`. Stops cleanly after `silence_duration_s`
+    of quiet following speech.
     """
     pre_roll_frames = max(1, pre_roll_ms // frame_ms)
     silence_frames_needed = max(1, int(round((silence_duration_s * 1000.0) / frame_ms)))
@@ -214,25 +217,55 @@ def capture_utterance_from_frames(
     silent_frames = 0
     wait_frames = 0
 
+    cal_samples: list[float] = []
+    noise_floor: float | None = None
+    speech_peak = 0.0
+
     for frame in frames:
         if not frame:
             break
         energy = pcm16_rms(frame)
 
+        # Optional short ambient noise-floor calibration (e.g. 300ms on live laptop mics)
+        if adaptive and calibration_frames > 0 and len(cal_samples) < calibration_frames:
+            cal_samples.append(energy)
+            ring.append(frame)
+            if len(cal_samples) == calibration_frames:
+                sorted_cal = sorted(cal_samples)
+                # Use lower-median so an early syllable doesn't inflate the ambient floor
+                noise_floor = sorted_cal[max(0, (len(sorted_cal) - 1) // 2)]
+            continue
+
+        start_thresh = silence_threshold
+        end_thresh = silence_threshold
+        if adaptive and noise_floor is not None:
+            start_thresh = max(silence_threshold, noise_floor * 1.9 + 0.015)
+            end_thresh = max(silence_threshold, noise_floor * 1.45 + 0.008)
+
         if not speaking:
-            if energy >= silence_threshold:
+            if energy >= start_thresh:
                 speaking = True
+                speech_peak = energy
                 recorded.extend(ring)
                 recorded.append(frame)
                 silent_frames = 0
             else:
+                if adaptive:
+                    noise_floor = (
+                        energy if noise_floor is None else (0.85 * noise_floor + 0.15 * energy)
+                    )
                 ring.append(frame)
                 wait_frames += 1
                 if max_wait_frames is not None and wait_frames >= max_wait_frames:
                     return b""
         else:
             recorded.append(frame)
-            if energy < silence_threshold:
+            if energy > speech_peak:
+                speech_peak = energy
+            effective_end = (
+                max(end_thresh, speech_peak * 0.18) if adaptive else end_thresh
+            )
+            if energy < effective_end:
                 silent_frames += 1
             else:
                 silent_frames = 0
@@ -339,9 +372,11 @@ class AudioRecorder:
         self,
         *,
         silence_threshold: float = 0.015,
-        silence_duration_s: float = 1.4,
+        silence_duration_s: float = 2.0,
         max_record_s: float = 20.0,
         wait_for_speech_s: float | None = 8.0,
+        adaptive: bool = True,
+        calibration_frames: int = 3,
     ) -> bytes:
         return capture_utterance_from_frames(
             self.iter_frames(),
@@ -350,6 +385,8 @@ class AudioRecorder:
             silence_duration_s=silence_duration_s,
             max_record_s=max_record_s,
             wait_for_speech_s=wait_for_speech_s,
+            adaptive=adaptive,
+            calibration_frames=calibration_frames,
         )
 
     def record_until_stop(
