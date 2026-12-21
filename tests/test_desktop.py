@@ -23,6 +23,10 @@ def test_get_system_status_returns_all_fields() -> None:
     assert "Volume:" in status
     assert "Wi-Fi:" in status
 
+    procs = desktop.get_top_processes(limit=5)
+    assert "Top memory-using processes:" in procs
+    assert "MB RAM" in procs
+
 
 def test_open_url_validates_schemes_and_shortcuts(monkeypatch) -> None:
     launched: list[list[str]] = []

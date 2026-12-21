@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import fcntl
 import io
 import math
 import shutil
@@ -407,7 +408,10 @@ class AudioRecorder:
 
 
 class AudioPlayer:
-    """Plays WAV audio bytes via sounddevice or PipeWire/PulseAudio/ALSA CLI tools."""
+    """Plays WAV audio bytes via sounddevice or PipeWire/PulseAudio/ALSA CLI tools (serialized)."""
+
+    _thread_lock = threading.Lock()
+    _audio_lock_path = Path(tempfile.gettempdir()) / "myjarvis-audio.lock"
 
     def __init__(self) -> None:
         self.backend = detect_audio_backends().player
@@ -416,41 +420,57 @@ class AudioPlayer:
         if not wav_bytes:
             return
 
-        if self.backend == "sounddevice":
-            import numpy as np
-            import sounddevice as sd
-
-            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-                sr = wf.getframerate()
-                channels = wf.getnchannels()
-                raw = wf.readframes(wf.getnframes())
-            pcm = np.frombuffer(raw, dtype=np.int16)
-            if channels > 1:
-                pcm = pcm.reshape(-1, channels)
-            sd.play(pcm, samplerate=sr, blocking=True)
-            return
-
-        if self.backend in {"pw-play", "paplay", "aplay"}:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp.write(wav_bytes)
-                tmp_path = Path(tmp.name)
+        with self._thread_lock:
+            lock_fh = None
             try:
-                cmd = [self.backend, str(tmp_path)]
-                if self.backend == "aplay":
-                    cmd = ["aplay", "-q", str(tmp_path)]
-                subprocess.run(
-                    cmd,
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                lock_fh = self._audio_lock_path.open("a+")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                lock_fh = None
+
+            try:
+                if self.backend == "sounddevice":
+                    import numpy as np
+                    import sounddevice as sd
+
+                    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                        sr = wf.getframerate()
+                        channels = wf.getnchannels()
+                        raw = wf.readframes(wf.getnframes())
+                    pcm = np.frombuffer(raw, dtype=np.int16)
+                    if channels > 1:
+                        pcm = pcm.reshape(-1, channels)
+                    sd.play(pcm, samplerate=sr, blocking=True)
+                    return
+
+                if self.backend in {"pw-play", "paplay", "aplay"}:
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                        tmp.write(wav_bytes)
+                        tmp_path = Path(tmp.name)
+                    try:
+                        cmd = [self.backend, str(tmp_path)]
+                        if self.backend == "aplay":
+                            cmd = ["aplay", "-q", str(tmp_path)]
+                        subprocess.run(
+                            cmd,
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+                    return
+
+                raise RuntimeError(
+                    "No audio playback backend found (sounddevice, pw-play, paplay, or aplay)."
                 )
             finally:
-                tmp_path.unlink(missing_ok=True)
-            return
-
-        raise RuntimeError(
-            "No audio playback backend found (sounddevice, pw-play, paplay, or aplay)."
-        )
+                if lock_fh is not None:
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                        lock_fh.close()
+                    except OSError:
+                        pass
 
     def play_chime(self, *, freq_hz: float = 660.0) -> None:
         try:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import os
 import shutil
 import subprocess
 import sys
@@ -1179,6 +1181,25 @@ def voice(
         console.print("[red]Invalid --mode.[/red] Choose 'wake', 'hold', 'ptt', or 'once'.")
         raise typer.Exit(code=1)
 
+    # Single-instance lock so two voice listeners never double-talk over each other!
+    voice_lock_path = Path.home() / ".myjarvis" / "voice.lock"
+    voice_lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = voice_lock_path.open("a+")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_fh.seek(0)
+        lock_fh.truncate()
+        lock_fh.write(f"{os.getpid()}\n")
+        lock_fh.flush()
+    except BlockingIOError:
+        lock_fh.close()
+        console.print(
+            "[yellow]Jarvis is already listening in another process (likely the background `myjarvis-voice.service`).[/yellow]\n"
+            "Just say [bold]'Hey Jarvis'[/bold] out loud — no second terminal needed!\n"
+            "[dim]If you want to run in this terminal instead, stop the background service first with: `jarvis voice-service stop`[/dim]"
+        )
+        raise typer.Exit(code=1) from None
+
     hold_key = key or cfg.voice.hold_key
     db = _open_db(cfg)
     backends = detect_audio_backends()
@@ -1254,6 +1275,12 @@ def voice(
                 )
     except KeyboardInterrupt:
         console.print("\n[dim]Voice mode stopped.[/dim]")
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
+        except OSError:
+            pass
 
 
 @app.command()

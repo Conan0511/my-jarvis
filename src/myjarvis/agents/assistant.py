@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from pydantic_ai import Agent, RunContext
@@ -73,7 +74,8 @@ _GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "desktop_status": re.compile(
-        r"\b(battery|ram|memory usage|cpu|disk|storage|wifi|wi-fi|system status|laptop status)\b",
+        r"\b(battery|ram|memory usage|cpu|disk|storage|wifi|wi-fi|system status|laptop status|"
+        r"optimize|slow|lag|process|processes|task manager|running apps|heavy)\b",
         re.IGNORECASE,
     ),
     "desktop_volume": re.compile(
@@ -325,6 +327,16 @@ def create_assistant(
     )
 
     @agent.instructions
+    def inject_live_context(ctx: RunContext[AgentDeps]) -> str:
+        del ctx
+        now = datetime.now().astimezone()
+        tz_name = now.tzname() or "local"
+        return (
+            f"Current local date & time: {now.strftime('%A, %B %d, %Y at %I:%M %p')} ({tz_name}).\n"
+            "Proactively use `remember_fact` when the user shares lasting personal preferences, favorite artists/songs, or routines."
+        )
+
+    @agent.instructions
     def inject_learned_instructions(ctx: RunContext[AgentDeps]) -> str:
         path = ctx.deps.config.evals.resolved_learned_instructions_path()
         if not path.is_file():
@@ -483,6 +495,12 @@ def create_assistant(
                 """Check laptop battery, RAM, CPU load, disk space, speaker volume, and Wi-Fi."""
                 del ctx
                 return _desktop.get_system_status()
+
+            @agent.tool
+            def get_top_processes(ctx: RunContext[AgentDeps], limit: int = 8) -> str:
+                """List the top RAM- and CPU-using apps/processes on this laptop to diagnose slowness or optimize memory."""
+                del ctx
+                return _desktop.get_top_processes(limit=limit)
 
         if "desktop_volume" in active_groups:
 

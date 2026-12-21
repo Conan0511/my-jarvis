@@ -195,6 +195,30 @@ def get_system_status() -> str:
     )
 
 
+def get_top_processes(limit: int = 8) -> str:
+    """List the top RAM- and CPU-using processes on this laptop for diagnostics & optimization."""
+    cap = max(3, min(limit, 15))
+    code, out, err = _run_cmd(
+        ["ps", "-eo", "pid,pcpu,pmem,rss,comm", "--sort=-rss", "--no-headers"],
+        timeout=3.0,
+    )
+    if code != 0 or not out:
+        return f"Could not inspect running processes: {err or 'ps unavailable'}"
+
+    lines: list[str] = []
+    for raw in out.splitlines()[:cap]:
+        parts = raw.split(None, 4)
+        if len(parts) < 5:
+            continue
+        pid, cpu_p, mem_p, rss_kb, comm = parts
+        try:
+            mb = int(rss_kb) / 1024.0
+            lines.append(f"- {comm} (PID {pid}): {mb:.0f} MB RAM ({mem_p}%), {cpu_p}% CPU")
+        except ValueError:
+            lines.append(f"- {comm} (PID {pid}): {mem_p}% RAM, {cpu_p}% CPU")
+    return "Top memory-using processes:\n" + "\n".join(lines) if lines else "No process info available."
+
+
 def control_volume(action: str, level: int | None = None) -> str:
     """Control system speaker volume: get, set (0-100), up, down, mute, unmute, toggle."""
     act = action.strip().lower()
