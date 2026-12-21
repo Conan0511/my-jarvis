@@ -11,7 +11,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from myjarvis.agents.assistant import select_tool_groups, trim_message_history
+from myjarvis.agents.assistant import ALL_TOOL_GROUPS, select_tool_groups, trim_message_history
 
 
 def test_select_tool_groups_avoids_tools_on_casual_prompts() -> None:
@@ -29,9 +29,12 @@ def test_select_tool_groups_avoids_tools_on_casual_prompts() -> None:
         "desktop_status",
     }
 
+    assert select_tool_groups("Set an alarm for 2:00 AM", tool_mode="auto") == {"desktop_clock"}
     assert select_tool_groups("Read README.md", tool_mode="none") == set()
-    assert len(select_tool_groups("Hi", tool_mode="all")) == 12
-    assert len(select_tool_groups("Hi", tool_mode="auto", pinned_skill="code-reviewer")) == 12
+    assert len(select_tool_groups("Hi", tool_mode="all")) == len(ALL_TOOL_GROUPS)
+    assert len(select_tool_groups("Hi", tool_mode="auto", pinned_skill="code-reviewer")) == len(
+        ALL_TOOL_GROUPS
+    )
 
 
 def test_trim_message_history_keeps_clean_turn_boundary() -> None:

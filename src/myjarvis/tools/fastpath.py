@@ -21,7 +21,7 @@ _COMPOUND_RE = re.compile(
 
 # Optional conversational politeness / wake prefixes stripped before matching
 _POLITE_PREFIX_RE = re.compile(
-    r"^(?:(?:hey\s+jarvis|jarvis)[,\s]+)?(?:(?:can|could|would|will)\s+you\s+|please\s+)*",
+    r"^(?:(?:hey\s+jarvis|jarvis|hey)[,\s]+)?(?:(?:can|could|would|will)\s+you\s+|please\s+)*",
     re.IGNORECASE,
 )
 
@@ -31,7 +31,7 @@ _OPEN_APP_RE = re.compile(
 )
 
 _SET_VOL_RE = re.compile(
-    r"^(?:please\s+)?(?:set|change|turn)?\s*(?:the\s+)?(?:volume|sound|audio)\s*(?:to|at)?\s*(\d{1,3})\s*%?(?:\s*percent)?[.!?]*$",
+    r"^(?:please\s+)?(?:set|change|turn|raise|lower|put|adjust)?\s*(?:the\s+|my\s+)?(?:(?:device|system|laptop|speaker)\s+)?(?:volume|sound|audio)\s*(?:to|at)?\s*(\d{1,3})\s*%?(?:\s*percent)?[.!?]*$",
     re.IGNORECASE,
 )
 
@@ -118,6 +118,31 @@ _LOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SET_ALARM_RE = re.compile(
+    r"^(?:(?:set|add|create|schedule)\s+(?:an?\s+|my\s+)?alarm(?:\s+(?:on|in)\s+(?:my\s+|the\s+)?clock(?:\s+app)?)?\s+(?:for|at)\s+|"
+    r"wake\s+me(?:\s+up)?\s+at\s+)"
+    r"(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|midnight|noon)"
+    r"(?:\s+(?:tomorrow|today|tonight|this\s+morning))?"
+    r"(?:\s+(?:called|named|labeled|for)\s+(.+?))?[.!?]*$",
+    re.IGNORECASE,
+)
+
+_LIST_ALARMS_RE = re.compile(
+    r"^(?:(?:list|show|check|get)\s+(?:all\s+)?(?:my\s+)?alarms|what\s+alarms\s+(?:do\s+i\s+have|are\s+set))[.!?]*$",
+    re.IGNORECASE,
+)
+
+_DELETE_ALARM_RE = re.compile(
+    r"^(?:delete|remove|cancel|clear)\s+(?:my\s+|the\s+)?(?:alarm\s+(?:for|at|named|called)\s+)?(.+?)(?:\s+alarm)?[.!?]*$",
+    re.IGNORECASE,
+)
+
+_SET_TIMER_RE = re.compile(
+    r"^(?:(?:set|start|create)\s+(?:a\s+)?timer\s+(?:for\s+)?(.+?)(?:\s+(?:called|named|for)\s+(.+?))?|"
+    r"remind\s+me\s+in\s+(\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?:\s+\d+\s*(?:minutes?|mins?|m|seconds?|secs?|s))?)\s+(?:to\s+)?(.+?))[.!?]*$",
+    re.IGNORECASE,
+)
+
 _FIND_FILE_RE = re.compile(
     r"^(?:please\s+)?(?:find|locate|search\s+for)\s+(?:my\s+)?(?:files?\s+(?:named|called|matching)\s+)?(.+?)"
     r"(?:\s+in\s+(?:my\s+)?(downloads|documents|desktop|home|~))?[.!?]*$",
@@ -177,7 +202,7 @@ def polish_fastpath_reply(tool_name: str, raw_response: str, config: JarvisConfi
 
     if low.startswith(_ERROR_PREFIXES):
         return f"My apologies{addr}. {text}"
-    if tool_name in {"get_system_status", "find_local_files"}:
+    if tool_name in {"get_system_status", "find_local_files", "list_alarms"}:
         return f"Here you are{addr}:\n{text}"
     if tool_name == "get_now_playing":
         return f"Of course{addr}. {text}"
@@ -306,6 +331,39 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
             tool_args={},
             response=desktop.lock_screen(),
         )
+
+    # 3c. Clock alarms & countdown timers (GNOME Clocks + systemd-run)
+    if _LIST_ALARMS_RE.match(text):
+        return FastPathResult(
+            tool_name="list_alarms",
+            tool_args={},
+            response=desktop.list_alarms(),
+        )
+    if m := _SET_ALARM_RE.match(text):
+        time_part = m.group(1).strip()
+        label_part = (m.group(2) or "").strip()
+        return FastPathResult(
+            tool_name="set_alarm",
+            tool_args={"time_str": time_part, "label": label_part},
+            response=desktop.set_alarm(time_part, label=label_part),
+        )
+    if "alarm" in text.lower() and (m := _DELETE_ALARM_RE.match(text)):
+        target_alarm = m.group(1).strip()
+        if target_alarm:
+            return FastPathResult(
+                tool_name="delete_alarm",
+                tool_args={"query": target_alarm},
+                response=desktop.delete_alarm(target_alarm),
+            )
+    if m := _SET_TIMER_RE.match(text):
+        duration_part = (m.group(1) or m.group(3) or "").strip()
+        timer_label = (m.group(2) or m.group(4) or "Timer").strip()
+        if duration_part and desktop._parse_duration_seconds(duration_part) is not None:
+            return FastPathResult(
+                tool_name="set_timer",
+                tool_args={"duration_str": duration_part, "label": timer_label},
+                response=desktop.set_timer(duration_part, label=timer_label),
+            )
 
     # 4. Notifications & clipboard
     if m := _NOTIFY_RE.match(text):

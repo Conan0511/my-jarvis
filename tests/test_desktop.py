@@ -304,4 +304,73 @@ def test_respectful_persona_and_fastpath_polishing() -> None:
     assert polish_fastpath_reply("control_volume", "Volume set to 50%.", cfg) == "Volume set to 50%."
 
 
+def test_gnome_clocks_alarm_and_timer_tools_and_fastpath(monkeypatch) -> None:
+    cfg = JarvisConfig()
+
+    # 1. GVariant round-trip parsing & serialization
+    sample_raw = (
+        "[{'name': <'6:30 AM Alarm'>, 'id': <'abc123'>, 'hour': <6>, 'minute': <30>, "
+        "'days': <@ai []>, 'snooze_minutes': <10>, 'ring_minutes': <5>, "
+        "'sound_uri': <'resource:///org/gnome/clocks/sounds/alarms/beep-beep.oga'>}]"
+    )
+    parsed = desktop._parse_gnome_clocks_alarms(sample_raw)
+    assert len(parsed) == 1
+    assert parsed[0]["hour"] == 6 and parsed[0]["minute"] == 30 and parsed[0]["days"] == []
+
+    # 2. Fake gsettings store so we never touch real user alarms in unit tests
+    store = {"alarms": sample_raw}
+    reloaded: list[bool] = []
+    systemd_cmds: list[list[str]] = []
+
+    monkeypatch.setattr(
+        desktop.shutil,
+        "which",
+        lambda cmd: f"/usr/bin/{cmd}" if cmd in {"gsettings", "systemd-run", "notify-send", "pw-play"} else None,
+    )
+    monkeypatch.setattr(desktop, "_reload_gnome_clocks_service", lambda: reloaded.append(True))
+
+    def fake_run(cmd: list[str], **_kw):
+        if cmd[:3] == ["gsettings", "get", "org.gnome.clocks"]:
+            return 0, store["alarms"], ""
+        if cmd[:3] == ["gsettings", "set", "org.gnome.clocks"]:
+            store["alarms"] = cmd[4]
+            return 0, "", ""
+        if cmd[0].endswith("systemd-run"):
+            systemd_cmds.append(cmd)
+            return 0, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(desktop, "_run_cmd", fake_run)
+
+    # Set alarm via natural spoken phrasing ("Hey, can you set an alarm for 2:00 a.m. tomorrow?")
+    r_set = try_fastpath_command("Hey, can you set an alarm for 2:00 a.m. tomorrow?", cfg)
+    assert r_set is not None and r_set.tool_name == "set_alarm"
+    assert "2:00 AM" in r_set.response
+    assert reloaded == [True]
+
+    # List alarms shows both 6:30 AM and newly added 2:00 AM
+    r_list = try_fastpath_command("Show my alarms", cfg)
+    assert r_list is not None and r_list.tool_name == "list_alarms"
+    assert "2:00 AM" in r_list.response and "6:30 AM" in r_list.response
+
+    # Delete the 2:00 AM alarm cleanly while preserving 6:30 AM
+    r_del = try_fastpath_command("Delete my 2:00 a.m. alarm", cfg)
+    assert r_del is not None and r_del.tool_name == "delete_alarm"
+    assert "2:00 AM" in r_del.response
+    remaining = desktop._parse_gnome_clocks_alarms(store["alarms"])
+    assert len(remaining) == 1 and remaining[0]["hour"] == 6
+
+    # Countdown timer / reminder via systemd-run
+    r_timer = try_fastpath_command("Remind me in 5 minutes to stretch", cfg)
+    assert r_timer is not None and r_timer.tool_name == "set_timer"
+    assert "5m" in r_timer.response and "stretch" in r_timer.response
+    assert any("--on-active=300s" in arg for arg in systemd_cmds[-1])
+
+    # Volume regression from trace #44: "Please raise the device volume to 80%."
+    monkeypatch.setattr(desktop, "control_volume", lambda act, level=None: f"vol:{act}:{level}")
+    r_vol = try_fastpath_command("Please raise the device volume to 80%.", cfg)
+    assert r_vol is not None and r_vol.tool_name == "control_volume" and r_vol.response == "vol:set:80"
+
+
+
 

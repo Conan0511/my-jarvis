@@ -29,6 +29,7 @@ DESKTOP_MICRO_GROUPS: frozenset[str] = frozenset(
         "desktop_apps",
         "desktop_media",
         "desktop_files",
+        "desktop_clock",
         "desktop_misc",
     }
 )
@@ -81,7 +82,7 @@ _GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "desktop_apps": re.compile(
         r"\b(open|launch|start|firefox|brave|edge|chrome|vscode|vs code|dolphin|konsole|kate|vlc|"
-        r"spotify|youtube|github|gmail|calculator|settings|browser)\b",
+        r"spotify|youtube|github|gmail|calculator|clock|clocks|settings|browser)\b",
         re.IGNORECASE,
     ),
     "desktop_media": re.compile(
@@ -90,6 +91,10 @@ _GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "desktop_files": re.compile(
         r"\b(find|locate|downloads|documents|desktop)\b",
+        re.IGNORECASE,
+    ),
+    "desktop_clock": re.compile(
+        r"\b(alarm|alarms|clock|clocks|timer|timers|countdown|remind|reminder|wake me|wake up)\b",
         re.IGNORECASE,
     ),
     "desktop_misc": re.compile(
@@ -243,19 +248,24 @@ def build_persona_instructions(config: JarvisConfig, *, voice_mode: bool, has_to
     if voice_mode and not has_tools:
         return (
             f"You are {name}, a personal voice assistant. {manner} "
+            "Never pretend you executed a device action unless you actually ran a tool. "
             "Reply in 1 to 3 short, natural spoken sentences without Markdown formatting."
         )
     if voice_mode:
         return (
             f"You are {name}, a personal voice assistant. {manner} "
-            "Call the required tool directly without preamble, then confirm politely in 1 to 2 short spoken sentences without Markdown."
+            "Call the required tool directly without preamble, never claim an action succeeded unless the tool confirmed it, "
+            "and confirm politely in 1 to 2 short spoken sentences without Markdown."
         )
     if not has_tools:
-        return f"You are {name}, a personal AI assistant. {manner}"
+        return (
+            f"You are {name}, a personal AI assistant. {manner} "
+            "Never pretend you executed a device action unless you actually ran a tool."
+        )
     return (
         f"You are {name}, a personal AI assistant. {manner}\n"
         "- Call the required tool directly without preamble, then report the result politely and clearly.\n"
-        "- Never invent file contents or command output; respect safety boundaries."
+        "- Never invent file contents, command output, or pretend a device action succeeded without calling its tool; respect safety boundaries."
     )
 
 
@@ -530,6 +540,41 @@ def create_assistant(
                 """Open a local file or folder inside your home directory with its default app."""
                 del ctx
                 return _desktop.open_local_path(path)
+
+        if "desktop_clock" in active_groups:
+
+            @agent.tool
+            def set_alarm(
+                ctx: RunContext[AgentDeps],
+                time_str: str,
+                label: str = "",
+                days: list[str] | None = None,
+            ) -> str:
+                """Set and enable a real alarm in the laptop's GNOME Clocks app (e.g. time_str='2:00 AM', label='Wake up', days=['Monday','Tuesday'])."""
+                del ctx
+                return _desktop.set_alarm(time_str, label=label, days=days)
+
+            @agent.tool
+            def list_alarms(ctx: RunContext[AgentDeps]) -> str:
+                """List all alarms currently configured in the laptop's GNOME Clocks app."""
+                del ctx
+                return _desktop.list_alarms()
+
+            @agent.tool
+            def delete_alarm(ctx: RunContext[AgentDeps], query: str) -> str:
+                """Remove a matching alarm by time (e.g. '2:00 AM') or name from GNOME Clocks."""
+                del ctx
+                return _desktop.delete_alarm(query)
+
+            @agent.tool
+            def set_timer(
+                ctx: RunContext[AgentDeps],
+                duration_str: str,
+                label: str = "Timer",
+            ) -> str:
+                """Start a real background countdown timer with desktop alert & chime (e.g. duration_str='10 minutes', label='Stretch')."""
+                del ctx
+                return _desktop.set_timer(duration_str, label=label)
 
         if "desktop_misc" in active_groups:
 

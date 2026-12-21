@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
@@ -44,6 +45,9 @@ APP_ALIASES: dict[str, tuple[str, ...]] = {
     "kate": ("org.kde.kate", "kate"),
     "vlc": ("vlc",),
     "spotify": ("spotify_spotify", "com.spotify.Client", "spotify"),
+    "clock": ("org.gnome.clocks", "gnome-clocks", "kclock"),
+    "clocks": ("org.gnome.clocks", "gnome-clocks", "kclock"),
+    "alarm": ("org.gnome.clocks", "gnome-clocks", "kclock"),
     "discord": ("discord", "com.discordapp.Discord"),
     "telegram": ("telegram", "org.telegram.desktop"),
     "settings": ("systemsettings", "gnome-control-center"),
@@ -1056,4 +1060,351 @@ def lock_screen() -> str:
         if code == 0:
             return "Screen locked."
     return "No screen locker (loginctl or KDE ScreenSaver) is available."
+
+
+# ---------------------------------------------------------------------------
+# Native Clock, Alarms (GNOME Clocks GSettings) & Countdown Timers (systemd-run)
+# ---------------------------------------------------------------------------
+
+_DEFAULT_ALARM_SOUND_URI = "resource:///org/gnome/clocks/sounds/alarms/beep-beep.oga"
+_DAY_NAME_TO_INT: dict[str, int] = {
+    "mon": 1, "monday": 1, "mondays": 1,
+    "tue": 2, "tues": 2, "tuesday": 2, "tuesdays": 2,
+    "wed": 3, "wednesday": 3, "wednesdays": 3,
+    "thu": 4, "thur": 4, "thurs": 4, "thursday": 4, "thursdays": 4,
+    "fri": 5, "friday": 5, "fridays": 5,
+    "sat": 6, "saturday": 6, "saturdays": 6,
+    "sun": 7, "sunday": 7, "sundays": 7,
+}
+_INT_TO_DAY_SHORT: dict[int, str] = {1: "Mon", 2: "Tue", 3: "Wed", 4: "Thu", 5: "Fri", 6: "Sat", 7: "Sun"}
+
+_GVARIANT_ENTRY_RE = re.compile(r"\{([^{}]*)\}")
+_GVARIANT_KV_RE = re.compile(r"'([^']+)'\s*:\s*<((?:[^<>']|'(?:\\.|[^'\\])*')*)>")
+
+
+def _gvariant_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _gvariant_unescape(text: str) -> str:
+    return text.replace("\\'", "'").replace("\\\\", "\\")
+
+
+def _parse_gnome_clocks_alarms(raw: str) -> list[dict]:
+    """Parse `gsettings get org.gnome.clocks alarms` GVariant `aa{sv}` output into Python dicts."""
+    text = raw.strip()
+    if not text or text in {"[]", "@aa{sv} []"}:
+        return []
+
+    alarms: list[dict] = []
+    for entry_match in _GVARIANT_ENTRY_RE.finditer(text):
+        body = entry_match.group(1)
+        item: dict = {}
+        for kv in _GVARIANT_KV_RE.finditer(body):
+            key = kv.group(1)
+            val_raw = kv.group(2).strip()
+            if val_raw.startswith("'") and val_raw.endswith("'"):
+                item[key] = _gvariant_unescape(val_raw[1:-1])
+            elif val_raw in {"true", "false"}:
+                item[key] = val_raw == "true"
+            elif val_raw.startswith("@ai") or val_raw.startswith("["):
+                item[key] = [int(n) for n in re.findall(r"\d+", val_raw)]
+            elif re.fullmatch(r"-?\d+", val_raw):
+                item[key] = int(val_raw)
+            else:
+                item[key] = val_raw
+        if "hour" in item and "minute" in item:
+            alarms.append(item)
+    return alarms
+
+
+def _serialize_gnome_clocks_alarms(alarms: list[dict]) -> str:
+    """Serialize Python alarm dicts back into valid GNOME Clocks GVariant `aa{sv}` syntax."""
+    if not alarms:
+        return "@aa{sv} []"
+
+    rendered_items: list[str] = []
+    for alarm in alarms:
+        parts: list[str] = []
+        for key, val in alarm.items():
+            if isinstance(val, bool):
+                v_str = "true" if val else "false"
+            elif isinstance(val, int):
+                v_str = str(val)
+            elif isinstance(val, list):
+                if not val:
+                    v_str = "@ai []"
+                else:
+                    v_str = "[" + ", ".join(str(int(d)) for d in val) + "]"
+            else:
+                v_str = f"'{_gvariant_escape(str(val))}'"
+            parts.append(f"'{key}': <{v_str}>")
+        rendered_items.append("{" + ", ".join(parts) + "}")
+    return "[" + ", ".join(rendered_items) + "]"
+
+
+def _format_clock_time(hour: int, minute: int) -> str:
+    suffix = "AM" if hour < 12 else "PM"
+    h12 = hour % 12 or 12
+    return f"{h12}:{minute:02d} {suffix}"
+
+
+def parse_spoken_time(time_str: str) -> tuple[int, int] | None:
+    """Parse spoken/typed time strings like '2:00 a.m.', '6:30 pm', '7 am', '14:30', 'midnight', 'noon'."""
+    cleaned = time_str.strip().lower().replace(".", "")
+    cleaned = re.sub(r"\b(tomorrow|today|tonight|this morning|in the morning|at night)\b", "", cleaned).strip()
+    if cleaned == "midnight":
+        return 0, 0
+    if cleaned == "noon":
+        return 12, 0
+
+    m = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", cleaned)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2)) if m.group(2) is not None else 0
+    meridiem = m.group(3)
+
+    if minute < 0 or minute > 59:
+        return None
+    if meridiem:
+        if hour < 1 or hour > 12:
+            return None
+        if meridiem == "am":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+    else:
+        if hour < 0 or hour > 23:
+            return None
+    return hour, minute
+
+
+def _reload_gnome_clocks_service() -> None:
+    """Reload the running GNOME Clocks background daemon so new GSettings alarms take effect immediately."""
+    clocks_bin = shutil.which("gnome-clocks")
+    if not clocks_bin:
+        return
+    # Quit existing gnome-clocks service gracefully so it reloads alarms from GSettings on restart
+    if shutil.which("pkill"):
+        _run_cmd(["pkill", "-x", "gnome-clocks"], timeout=2.0)
+        time.sleep(0.25)
+    subprocess.Popen(
+        [clocks_bin, "--gapplication-service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def set_alarm(
+    time_str: str,
+    *,
+    label: str = "",
+    days: list[str] | None = None,
+) -> str:
+    """Create and enable a real alarm in the native GNOME Clocks application."""
+    parsed = parse_spoken_time(time_str)
+    if parsed is None:
+        return f"Could not understand alarm time '{time_str}'. Try e.g. '2:00 AM' or '18:30'."
+    hour, minute = parsed
+
+    if not shutil.which("gsettings"):
+        return "gsettings is not available to configure GNOME Clocks alarms."
+
+    code, raw, err = _run_cmd(["gsettings", "get", "org.gnome.clocks", "alarms"], timeout=3.0)
+    if code != 0:
+        return f"Could not read GNOME Clocks alarms: {err or 'schema unavailable'}"
+
+    alarms = _parse_gnome_clocks_alarms(raw)
+    day_ints: list[int] = []
+    if days:
+        for d in days:
+            mapped = _DAY_NAME_TO_INT.get(d.strip().lower())
+            if mapped and mapped not in day_ints:
+                day_ints.append(mapped)
+        day_ints.sort()
+
+    pretty_time = _format_clock_time(hour, minute)
+    alarm_name = label.strip() or f"{pretty_time} Alarm"
+
+    # Update existing alarm at same time + days if present, otherwise append a new active alarm
+    updated_existing = False
+    for existing in alarms:
+        if existing.get("hour") == hour and existing.get("minute") == minute and existing.get("days", []) == day_ints:
+            existing["active"] = True
+            if label.strip():
+                existing["name"] = alarm_name
+            updated_existing = True
+            break
+
+    if not updated_existing:
+        alarms.append(
+            {
+                "name": alarm_name,
+                "id": uuid.uuid4().hex,
+                "active": True,
+                "hour": hour,
+                "minute": minute,
+                "days": day_ints,
+                "snooze_minutes": 10,
+                "ring_minutes": 5,
+                "sound_uri": _DEFAULT_ALARM_SOUND_URI,
+            }
+        )
+
+    serialized = _serialize_gnome_clocks_alarms(alarms)
+    w_code, _, w_err = _run_cmd(["gsettings", "set", "org.gnome.clocks", "alarms", serialized], timeout=3.0)
+    if w_code != 0:
+        return f"Could not save alarm to GNOME Clocks: {w_err}"
+
+    _reload_gnome_clocks_service()
+    repeat_note = (
+        f" (repeating {', '.join(_INT_TO_DAY_SHORT[d] for d in day_ints)})"
+        if day_ints
+        else ""
+    )
+    verb = "Enabled existing" if updated_existing else "Set"
+    return f"{verb} alarm '{alarm_name}' for {pretty_time}{repeat_note} in your Clock app."
+
+
+def list_alarms() -> str:
+    """List all alarms currently configured in the native GNOME Clocks application."""
+    if not shutil.which("gsettings"):
+        return "gsettings is not available to read GNOME Clocks alarms."
+
+    code, raw, err = _run_cmd(["gsettings", "get", "org.gnome.clocks", "alarms"], timeout=3.0)
+    if code != 0:
+        return f"Could not read GNOME Clocks alarms: {err or 'schema unavailable'}"
+
+    alarms = _parse_gnome_clocks_alarms(raw)
+    if not alarms:
+        return "You have no alarms set in your Clock app."
+
+    lines: list[str] = []
+    for alarm in sorted(alarms, key=lambda a: (int(a.get("hour", 0)), int(a.get("minute", 0)))):
+        t_str = _format_clock_time(int(alarm["hour"]), int(alarm["minute"]))
+        name = str(alarm.get("name") or f"{t_str} Alarm")
+        active = alarm.get("active", True)
+        state = "ON" if active else "OFF"
+        day_list = alarm.get("days") or []
+        rep = f" [{', '.join(_INT_TO_DAY_SHORT.get(d, str(d)) for d in day_list)}]" if day_list else ""
+        lines.append(f"- {t_str} — {name} ({state}){rep}")
+    return "\n".join(lines)
+
+
+def delete_alarm(query: str) -> str:
+    """Delete a matching alarm (by time like '2:00 AM' or by name) from GNOME Clocks."""
+    cleaned = query.strip()
+    if not cleaned:
+        return "Please specify which alarm time or name you want to remove."
+    if not shutil.which("gsettings"):
+        return "gsettings is not available to modify GNOME Clocks alarms."
+
+    code, raw, err = _run_cmd(["gsettings", "get", "org.gnome.clocks", "alarms"], timeout=3.0)
+    if code != 0:
+        return f"Could not read GNOME Clocks alarms: {err or 'schema unavailable'}"
+
+    alarms = _parse_gnome_clocks_alarms(raw)
+    parsed_time = parse_spoken_time(cleaned)
+    low = cleaned.lower()
+
+    kept: list[dict] = []
+    removed: list[str] = []
+    for alarm in alarms:
+        matches_time = (
+            parsed_time is not None
+            and alarm.get("hour") == parsed_time[0]
+            and alarm.get("minute") == parsed_time[1]
+        )
+        matches_name = low in str(alarm.get("name", "")).lower()
+        if matches_time or matches_name:
+            t_str = _format_clock_time(int(alarm["hour"]), int(alarm["minute"]))
+            removed.append(f"{alarm.get('name', t_str)} ({t_str})")
+        else:
+            kept.append(alarm)
+
+    if not removed:
+        return f"No alarm matching '{cleaned}' was found in your Clock app."
+
+    serialized = _serialize_gnome_clocks_alarms(kept)
+    w_code, _, w_err = _run_cmd(["gsettings", "set", "org.gnome.clocks", "alarms", serialized], timeout=3.0)
+    if w_code != 0:
+        return f"Could not update GNOME Clocks alarms: {w_err}"
+
+    _reload_gnome_clocks_service()
+    return f"Removed alarm(s) from your Clock app: {', '.join(removed)}."
+
+
+def _parse_duration_seconds(duration_str: str) -> int | None:
+    """Parse spoken durations like '10 minutes', '1 hour 30 minutes', '45 seconds', '2m 30s'."""
+    text = duration_str.strip().lower()
+    total = 0
+    matched_any = False
+    for num_s, unit in re.findall(r"(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", text):
+        matched_any = True
+        val = int(num_s)
+        if unit.startswith("h"):
+            total += val * 3600
+        elif unit.startswith("m"):
+            total += val * 60
+        else:
+            total += val
+    return total if matched_any and total > 0 else None
+
+
+def set_timer(duration_str: str, *, label: str = "Timer") -> str:
+    """Start a persistent OS-level countdown timer via systemd-run with urgent desktop alert and chime."""
+    seconds = _parse_duration_seconds(duration_str)
+    if seconds is None:
+        return f"Could not understand timer duration '{duration_str}'. Try e.g. '10 minutes' or '45 seconds'."
+    if seconds > 86400 * 7:
+        return "Timer duration cannot exceed 7 days."
+
+    safe_label = re.sub(r"[\r\n`$\"';&|<>]", "", label.strip())[:80] or "Timer"
+    sound_path = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
+    player = shutil.which("pw-play") or shutil.which("paplay")
+    notify = shutil.which("notify-send")
+
+    cmd_parts: list[str] = []
+    if notify:
+        cmd_parts.append(f'{notify} -u critical "Jarvis Timer" "{safe_label} is up!"')
+    if player and Path(sound_path).is_file():
+        cmd_parts.append(f'{player} "{sound_path}"')
+    if not cmd_parts:
+        return "No desktop notification or audio player available for timers."
+
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run:
+        return "systemd-run is not available to schedule background timers."
+
+    unit_name = f"jarvis-timer-{uuid.uuid4().hex[:8]}"
+    code, _, err = _run_cmd(
+        [
+            systemd_run,
+            "--user",
+            "--unit",
+            unit_name,
+            f"--on-active={seconds}s",
+            "--timer-property=AccuracySec=1s",
+            "/bin/sh",
+            "-c",
+            "; ".join(cmd_parts),
+        ],
+        timeout=4.0,
+    )
+    if code != 0:
+        return f"Could not start timer: {err or 'systemd-run error'}"
+
+    hrs, rem = divmod(seconds, 3600)
+    mins, secs = divmod(rem, 60)
+    human_parts = []
+    if hrs:
+        human_parts.append(f"{hrs}h")
+    if mins:
+        human_parts.append(f"{mins}m")
+    if secs:
+        human_parts.append(f"{secs}s")
+    pretty = " ".join(human_parts)
+    return f"Timer '{safe_label}' set for {pretty}."
 
