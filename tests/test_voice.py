@@ -541,6 +541,34 @@ def test_british_tts_edge_primary_with_offline_piper_fallback_and_phonetic_wake(
     engine.speak("Right away, sir.")
     assert played[-1] == b"RIFF_PIPER_GB"
 
+    # 4. Repeated wake phrase hallucination loop collapses cleanly to empty command
+    assert extract_wake_command("Hey Jarvis. Hey Jarvis. Hey Jarvis. Hey Jarvis.") == (True, "")
+    assert extract_wake_command("Hey Jarvis. Hey Jarvis, check battery") == (True, "check battery")
+
+
+async def test_edge_tts_works_inside_running_asyncio_event_loop(monkeypatch) -> None:
+    """Regression: fast-path voice turns call tts.speak() inside an active asyncio loop."""
+    import sys
+    import types
+    from myjarvis.voice import tts as tts_mod
+
+    class _FakeCommunicate:
+        def __init__(self, text: str, voice: str) -> None:
+            self.text = text
+            self.voice = voice
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"FAKE_MP3"}
+
+    fake_mod = types.SimpleNamespace(Communicate=_FakeCommunicate)
+    monkeypatch.setitem(sys.modules, "edge_tts", fake_mod)
+    monkeypatch.setattr(tts_mod, "_mp3_bytes_to_wav_bytes", lambda data: b"WAV:" + data)
+
+    # Must succeed cleanly INSIDE an async def without raising 'asyncio.run() cannot be called...'
+    wav = tts_mod._synthesize_edge_tts_wav("Right away, sir.", voice="en-GB-RyanNeural")
+    assert wav == b"WAV:FAKE_MP3"
+
+
 
 
 

@@ -54,10 +54,22 @@ def extract_wake_command(
     if not cleaned:
         return False, ""
 
-    for pattern in _build_wake_patterns(wake_word):
+    patterns = _build_wake_patterns(wake_word)
+    for pattern in patterns:
         match = pattern.search(cleaned)
         if match:
             after = cleaned[match.end() :].lstrip(" ,.:;!?-\t\n").strip()
+            # Guard against Whisper hallucination loops ("Hey Jarvis. Hey Jarvis. Hey Jarvis...")
+            while after:
+                stripped_again = False
+                for p2 in patterns:
+                    m2 = p2.match(after)
+                    if m2:
+                        after = after[m2.end() :].lstrip(" ,.:;!?-\t\n").strip()
+                        stripped_again = True
+                        break
+                if not stripped_again:
+                    break
             return True, after
 
     return False, ""

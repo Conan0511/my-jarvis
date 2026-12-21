@@ -270,13 +270,13 @@ def build_persona_instructions(config: JarvisConfig, *, voice_mode: bool, has_to
         return (
             f"You are {name}, a personal voice assistant. {manner} "
             "Never pretend you executed a device action unless you actually ran a tool. "
-            "Reply in 1 to 3 short, natural spoken sentences without Markdown formatting."
+            "Keep replies concise (1 to 2 short, natural spoken sentences) with no Markdown, URLs, or technical jargon."
         )
     if voice_mode:
         return (
             f"You are {name}, a personal voice assistant. {manner} "
             "Call the required tool directly without preamble, never claim an action succeeded unless the tool confirmed it, "
-            "and confirm politely in 1 to 2 short spoken sentences without Markdown."
+            "and confirm in 1 brief, natural spoken sentence with no Markdown, URLs, or technical variable names."
         )
     if not has_tools:
         return (

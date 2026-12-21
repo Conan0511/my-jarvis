@@ -142,6 +142,9 @@ class LocalWhisperSTT:
             "vad_filter": use_vad,
             "condition_on_previous_text": False,
             "initial_prompt": self.initial_prompt,
+            "no_speech_threshold": 0.6,
+            "compression_ratio_threshold": 2.0,
+            "log_prob_threshold": -0.8,
         }
         if self.language:
             kwargs["language"] = self.language

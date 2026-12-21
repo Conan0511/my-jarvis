@@ -88,9 +88,9 @@ class VoiceAssistantLoop:
         self.recorder = recorder or AudioRecorder(sample_rate=config.voice.sample_rate)
         self.player = player or AudioPlayer()
         self.stt: SpeechToText = stt or build_stt(config)
-        # Dedicated local-only wake gate with laser-focused wake prompt (0 cloud calls while idle)
+        # Dedicated local-only wake gate with concise prompt to avoid Whisper repetition loops
         wake_phrase_hint = config.voice.wake_word.replace("_", " ").title()
-        wake_prompt = f"{wake_phrase_hint}. Jarvis. Okay Jarvis. Hi Jarvis."
+        wake_prompt = wake_phrase_hint
         if stt is not None:
             self.wake_stt: SpeechToText = stt
         elif isinstance(self.stt, HybridSTT):

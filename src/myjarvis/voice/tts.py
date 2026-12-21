@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import io
 import queue
 import re
@@ -198,11 +199,32 @@ def _synthesize_edge_tts_wav(text: str, *, voice: str = "en-GB-RyanNeural") -> b
                 chunks.append(chunk["data"])
         return b"".join(chunks)
 
-    # Always run in a dedicated event loop (safe when called from SpeechQueue worker threads)
-    mp3_bytes = asyncio.run(_collect())
-    if not mp3_bytes:
-        raise RuntimeError("Edge TTS returned empty audio.")
-    return _mp3_bytes_to_wav_bytes(mp3_bytes)
+    def _run_sync() -> bytes:
+        return asyncio.run(_collect())
+
+    last_err: Exception | None = None
+    for _attempt in range(2):
+        try:
+            try:
+                asyncio.get_running_loop()
+                loop_running = True
+            except RuntimeError:
+                loop_running = False
+
+            if loop_running:
+                # Safe when called from async fast-path turns without raising RuntimeError
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    mp3_bytes = pool.submit(_run_sync).result(timeout=15.0)
+            else:
+                mp3_bytes = _run_sync()
+
+            if not mp3_bytes:
+                raise RuntimeError("Edge TTS returned empty audio.")
+            return _mp3_bytes_to_wav_bytes(mp3_bytes)
+        except Exception as exc:
+            last_err = exc
+    assert last_err is not None
+    raise last_err
 
 
 class LocalTTS:

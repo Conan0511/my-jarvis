@@ -674,9 +674,64 @@ def _resolve_spotify_via_genius(query: str, timeout: float = 4.0) -> tuple[str, 
     return None
 
 
+def _canonicalize_song_query(query: str, timeout: float = 3.5) -> tuple[str, str] | None:
+    """
+    Use free zero-auth iTunes / Deezer fuzzy search to fix phonetic voice misspellings
+    (e.g. 'The Beginning by Flood Mangoes' -> ('The Beginning', 'Flawed Mangoes')).
+    """
+    cleaned = re.sub(r"\s+", " ", query.strip())
+    if not cleaned:
+        return None
+    try:
+        resp = httpx.get(
+            "https://itunes.apple.com/search",
+            params={"term": cleaned, "entity": "song", "limit": 1},
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            results = resp.json().get("results", [])
+            if results:
+                track = str(results[0].get("trackName") or "").strip()
+                artist = str(results[0].get("artistName") or "").strip()
+                if track and artist:
+                    return track, artist
+    except Exception:
+        pass
+    try:
+        resp = httpx.get(
+            "https://api.deezer.com/search",
+            params={"q": cleaned, "limit": 1},
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            items = resp.json().get("data", [])
+            if items:
+                track = str(items[0].get("title") or "").strip()
+                artist = str(items[0].get("artist", {}).get("name") or "").strip()
+                if track and artist:
+                    return track, artist
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_spotify_track(query: str) -> tuple[str, str] | None:
-    """Resolve a spoken song query to `(spotify:track:<id>, display_label)`."""
-    return _resolve_spotify_via_web_api(query) or _resolve_spotify_via_genius(query)
+    """Resolve a spoken song query to `(spotify:track:<id>, display_label)` with fuzzy spelling repair."""
+    # First try official Spotify Web API if configured (handles 100% of catalog + fuzzy typos)
+    hit = _resolve_spotify_via_web_api(query)
+    if hit is not None:
+        return hit
+
+    # Repair phonetic misspellings (e.g. 'Flood Mangoes' -> 'Flawed Mangoes') before lookup
+    canon = _canonicalize_song_query(query)
+    if canon is not None:
+        canon_q = f"{canon[0]} {canon[1]}"
+        if canon_q.lower() != query.strip().lower():
+            hit = _resolve_spotify_via_web_api(canon_q) or _resolve_spotify_via_genius(canon_q)
+            if hit is not None:
+                return hit
+
+    return _resolve_spotify_via_genius(query)
 
 
 def _is_spotify_mpris_active() -> bool:
@@ -770,13 +825,13 @@ def play_music(query: str, source: str = "auto") -> str:
                 return f"Starting '{label}' on Spotify."
             return "Spotify launcher is not available."
 
-        # Fallback to Spotify search if no track ID could be resolved
-        search_uri = f"spotify:search:{quote_plus(cleaned)}"
+        # Fallback to Spotify search (using fuzzy-corrected title/artist when available)
+        canon = _canonicalize_song_query(cleaned)
+        search_term = f"{canon[0]} {canon[1]}" if canon else cleaned
+        search_label = f"{canon[0]} by {canon[1]}" if canon else cleaned
+        search_uri = f"spotify:search:{quote_plus(search_term)}"
         if _launch_spotify_uri(search_uri, allow_bg_autoplay=False):
-            return (
-                f"Opened Spotify search for '{cleaned}' "
-                "(couldn't resolve a direct track link; set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET for 100% direct playback)."
-            )
+            return f"Opened '{search_label}' in Spotify search."
         return "Spotify launcher is not available."
 
     if src in {"local", "vlc", "auto"}:
@@ -816,7 +871,7 @@ def play_music(query: str, source: str = "auto") -> str:
         start_new_session=True,
     )
     if watch_url:
-        return f"Playing '{cleaned}' on YouTube ({watch_url})."
+        return f"Playing '{cleaned}' on YouTube."
     return f"Opened YouTube search for '{cleaned}'."
 
 
