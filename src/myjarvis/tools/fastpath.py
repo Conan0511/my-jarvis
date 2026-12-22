@@ -304,7 +304,11 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
     if m := _PLAY_SONG_RE.match(text):
         song_query = m.group(1).strip(" ,:-")
         source = (m.group(2) or "auto").lower()
-        if song_query:
+        if song_query and not re.match(
+            r"^(?:that|this|it|something|anything|what\s+you|you\s+just|the\s+one)\b",
+            song_query,
+            re.IGNORECASE,
+        ):
             return FastPathResult(
                 tool_name="play_music",
                 tool_args={"query": song_query, "source": source},
