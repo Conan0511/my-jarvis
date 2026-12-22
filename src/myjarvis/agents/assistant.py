@@ -96,7 +96,8 @@ _GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "desktop_clock": re.compile(
-        r"\b(alarm|alarms|clock|clocks|timer|timers|countdown|remind|reminder|wake me|wake up)\b",
+        r"\b(alarm|alarms|clock|clocks|timer|timers|countdown|remind|reminder|wake me|wake up|"
+        r"what time|current time|what date|what day|hours from now|minutes from now)\b",
         re.IGNORECASE,
     ),
     "desktop_misc": re.compile(
@@ -330,9 +331,11 @@ def create_assistant(
     def inject_live_context(ctx: RunContext[AgentDeps]) -> str:
         del ctx
         now = datetime.now().astimezone()
-        tz_name = now.tzname() or "local"
+        tz_str = _desktop._format_utc_offset(now)
         return (
-            f"Current local date & time: {now.strftime('%A, %B %d, %Y at %I:%M %p')} ({tz_name}).\n"
+            f"Exact current local date & time: {now.strftime('%A, %B %d, %Y at %I:%M %p')} ({tz_str}). "
+            "ALWAYS trust this exact local clock and `get_current_time` (never guess or web-search the time). "
+            "For relative alarms like '3 hours from now', pass '3 hours from now' directly to `set_alarm`.\n"
             "Proactively use `remember_fact` when the user shares lasting personal preferences, favorite artists/songs, or routines."
         )
 
@@ -397,7 +400,9 @@ def create_assistant(
             except PathAccessError as exc:
                 return str(exc)
 
-    if "shell" in active_groups:
+    # In voice mode with confirm_shell=True there is no interactive confirmation prompt,
+    # so omit run_shell rather than letting the model waste time retrying blocked shell calls.
+    if "shell" in active_groups and not (voice_mode and config.tools.confirm_shell):
 
         @agent.tool
         async def run_shell(ctx: RunContext[AgentDeps], command: str) -> str:
@@ -583,13 +588,19 @@ def create_assistant(
         if "desktop_clock" in active_groups:
 
             @agent.tool
+            def get_current_time(ctx: RunContext[AgentDeps], offset: str = "") -> str:
+                """Get the exact current local date & time, or compute a future/past time (e.g. offset='3 hours' or '45 minutes')."""
+                del ctx
+                return _desktop.get_current_time(offset=offset)
+
+            @agent.tool
             def set_alarm(
                 ctx: RunContext[AgentDeps],
                 time: str,
                 label: str = "",
                 days: list[str] | None = None,
             ) -> str:
-                """Set and enable a real alarm in the laptop's GNOME Clocks app (e.g. time='2:00 AM', label='Wake up', days=['Monday','Tuesday'])."""
+                """Set and enable a real alarm in GNOME Clocks. Accepts clock times ('2:00 AM', '14:30') OR relative offsets ('3 hours from now', 'in 45 minutes')."""
                 del ctx
                 return _desktop.set_alarm(time, label=label, days=days)
 

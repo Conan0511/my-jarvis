@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
@@ -1228,9 +1228,56 @@ def _format_clock_time(hour: int, minute: int) -> str:
     return f"{h12}:{minute:02d} {suffix}"
 
 
-def parse_spoken_time(time_str: str) -> tuple[int, int] | None:
-    """Parse spoken/typed time strings like '2:00 a.m.', '6:30 pm', '7 am', '14:30', 'midnight', 'noon'."""
+def _format_utc_offset(dt: datetime) -> str:
+    offset = dt.utcoffset()
+    if offset is None:
+        return "local time"
+    total_mins = int(offset.total_seconds() // 60)
+    sign = "+" if total_mins >= 0 else "-"
+    hrs, mins = divmod(abs(total_mins), 60)
+    return f"UTC{sign}{hrs:02d}:{mins:02d}"
+
+
+def get_current_time(offset: str = "") -> str:
+    """Return the exact local clock time and date (optionally offset by e.g. '3 hours' or '45 minutes')."""
+    now = datetime.now().astimezone()
+    tz_str = _format_utc_offset(now)
+    now_clock = _format_clock_time(now.hour, now.minute)
+    now_date = now.strftime("%A, %B %d, %Y")
+
+    cleaned_offset = offset.strip()
+    if cleaned_offset:
+        secs = _parse_duration_seconds(cleaned_offset)
+        if secs is not None:
+            is_past = bool(re.search(r"\b(ago|before|earlier)\b", cleaned_offset, re.I))
+            delta = timedelta(seconds=-secs if is_past else secs)
+            target = now + delta
+            target_clock = _format_clock_time(target.hour, target.minute)
+            target_date = target.strftime("%A, %B %d, %Y")
+            direction = "ago" if is_past else "from now"
+            return (
+                f"It is currently {now_clock} ({tz_str}). "
+                f"{cleaned_offset} {direction} is {target_clock} on {target_date}."
+            )
+
+    return f"It is currently {now_clock} on {now_date} ({tz_str})."
+
+
+def parse_spoken_time(time_str: str, *, now: datetime | None = None) -> tuple[int, int] | None:
+    """
+    Parse spoken/typed time strings including both clock times ('2:00 a.m.', '14:30', 'noon')
+    and relative offsets ('3 hours from now', 'in 45 minutes', '1 hour 30 minutes from now').
+    """
     cleaned = time_str.strip().lower().replace(".", "")
+
+    # 1. Relative offset ("in 3 hours", "3 hours from now", "45 minutes from now")
+    if re.search(r"\b(from now|later)\b", cleaned) or re.match(r"^in\s+\d+", cleaned):
+        secs = _parse_duration_seconds(cleaned)
+        if secs is not None:
+            ref = now or datetime.now().astimezone()
+            target = ref + timedelta(seconds=secs)
+            return target.hour, target.minute
+
     cleaned = re.sub(r"\b(tomorrow|today|tonight|this morning|in the morning|at night)\b", "", cleaned).strip()
     if cleaned == "midnight":
         return 0, 0
@@ -1427,8 +1474,16 @@ def delete_alarm(query: str) -> str:
 
 
 def _parse_duration_seconds(duration_str: str) -> int | None:
-    """Parse spoken durations like '10 minutes', '1 hour 30 minutes', '45 seconds', '2m 30s'."""
+    """Parse spoken durations like '10 minutes', '1 hour 30 minutes', '3 hours', '45 seconds', '2m 30s'."""
     text = duration_str.strip().lower()
+    word_nums = {
+        "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+        "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+        "fifteen": "15", "twenty": "20", "thirty": "30", "forty-five": "45",
+    }
+    for word, digit in word_nums.items():
+        text = re.sub(rf"\b{word}\b", digit, text)
+    text = re.sub(r"\b(?:an|a)\s+(hour|minute|second)\b", r"1 \1", text)
     total = 0
     matched_any = False
     for num_s, unit in re.findall(r"(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", text):

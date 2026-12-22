@@ -119,10 +119,25 @@ _LOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CURRENT_TIME_RE = re.compile(
+    r"^(?:what\s+time\s+is\s+it(?:\s+(?:right\s+now|now))?|"
+    r"what(?:'s| is)\s+(?:the\s+)?(?:current\s+)?(?:time|date|day)(?:\s+(?:right\s+now|now|today))?|"
+    r"tell\s+me\s+the\s+(?:current\s+)?(?:time|date)|"
+    r"what\s+day\s+(?:of\s+the\s+week\s+)?is\s+(?:it|today))[.!?]*$",
+    re.IGNORECASE,
+)
+
+_RELATIVE_TIME_RE = re.compile(
+    r"^what\s+time\s+(?:will\s+it\s+be|is\s+it)\s+"
+    r"(?:in\s+(.+?)|(.+?)\s+from\s+now)[.!?]*$",
+    re.IGNORECASE,
+)
+
 _SET_ALARM_RE = re.compile(
-    r"^(?:(?:set|add|create|schedule)\s+(?:an?\s+|my\s+)?alarm(?:\s+(?:on|in)\s+(?:my\s+|the\s+)?clock(?:\s+app)?)?\s+(?:for|at)\s+|"
-    r"wake\s+me(?:\s+up)?\s+at\s+)"
-    r"(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|midnight|noon)"
+    r"^(?:(?:set|add|create|schedule)\s+(?:an?\s+|my\s+)?alarm(?:\s+(?:on|in)\s+(?:my\s+|the\s+)?clock(?:\s+app)?)?\s+(?:(?:for|at)\s+)?|"
+    r"wake\s+me(?:\s+up)?\s+(?:at\s+)?)"
+    r"((?:in\s+)?\d+\s*(?:hours?|hrs?|minutes?|mins?)(?:\s+(?:and\s+)?\d+\s*(?:minutes?|mins?))?(?:\s+from\s+now)?|"
+    r"\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|midnight|noon)"
     r"(?:\s+(?:tomorrow|today|tonight|this\s+morning))?"
     r"(?:\s+(?:called|named|labeled|for)\s+(.+?))?[.!?]*$",
     re.IGNORECASE,
@@ -205,7 +220,7 @@ def polish_fastpath_reply(tool_name: str, raw_response: str, config: JarvisConfi
         return f"My apologies{addr}. {text}"
     if tool_name in {"get_system_status", "find_local_files", "list_alarms"}:
         return f"Here you are{addr}:\n{text}"
-    if tool_name == "get_now_playing":
+    if tool_name in {"get_now_playing", "get_current_time"}:
         return f"Of course{addr}. {text}"
     if tool_name in {"play_music", "open_application", "open_url", "open_in_app", "search_in_browser"}:
         return f"Right away{addr}. {text}"
@@ -333,7 +348,21 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
             response=desktop.lock_screen(),
         )
 
-    # 3c. Clock alarms & countdown timers (GNOME Clocks + systemd-run)
+    # 3c. Clock time, alarms & countdown timers (exact local clock + GNOME Clocks + systemd-run)
+    if _CURRENT_TIME_RE.match(text):
+        return FastPathResult(
+            tool_name="get_current_time",
+            tool_args={},
+            response=desktop.get_current_time(),
+        )
+    if m := _RELATIVE_TIME_RE.match(text):
+        offset_part = (m.group(1) or m.group(2) or "").strip()
+        if offset_part and desktop._parse_duration_seconds(offset_part) is not None:
+            return FastPathResult(
+                tool_name="get_current_time",
+                tool_args={"offset": offset_part},
+                response=desktop.get_current_time(offset=offset_part),
+            )
     if _LIST_ALARMS_RE.match(text):
         return FastPathResult(
             tool_name="list_alarms",

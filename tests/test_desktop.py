@@ -387,6 +387,26 @@ def test_gnome_clocks_alarm_and_timer_tools_and_fastpath(monkeypatch) -> None:
     assert "Removed all 1 alarm(s)" in r_clear
     assert desktop._parse_gnome_clocks_alarms(store["alarms"]) == []
 
+    # Exact current time & relative time fast-path ("What time is it?", "3 hours from now", relative alarm)
+    from datetime import datetime, timezone
+
+    r_time = try_fastpath_command("Hey Jarvis, what time is it?", cfg)
+    assert r_time is not None and r_time.tool_name == "get_current_time"
+    assert "It is currently " in r_time.response and "UTC" in r_time.response
+
+    r_rel_time = try_fastpath_command("What time will it be 3 hours from now?", cfg)
+    assert r_rel_time is not None and r_rel_time.tool_name == "get_current_time"
+    assert "3 hours from now is " in r_rel_time.response
+
+    fixed_now = datetime(2026, 12, 22, 8, 0, tzinfo=timezone.utc)
+    assert desktop.parse_spoken_time("3 hours from now", now=fixed_now) == (11, 0)
+    assert desktop.parse_spoken_time("in 45 minutes", now=fixed_now) == (8, 45)
+
+    r_rel_alarm = try_fastpath_command("Set an alarm 3 hours from now", cfg)
+    assert r_rel_alarm is not None and r_rel_alarm.tool_name == "set_alarm"
+    assert "in your Clock app." in r_rel_alarm.response
+
+
 
 
 
