@@ -408,19 +408,46 @@ class AudioRecorder:
 
 
 class AudioPlayer:
-    """Plays WAV audio bytes via sounddevice or PipeWire/PulseAudio/ALSA CLI tools (serialized)."""
+    """Plays WAV audio bytes via sounddevice or PipeWire/PulseAudio/ALSA CLI tools (serialized & interruptible)."""
 
     _thread_lock = threading.Lock()
     _audio_lock_path = Path(tempfile.gettempdir()) / "myjarvis-audio.lock"
 
     def __init__(self) -> None:
         self.backend = detect_audio_backends().player
+        self._proc_lock = threading.Lock()
+        self._active_proc: subprocess.Popen | None = None
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        """Immediately halt any active audio playback (<20ms latency)."""
+        self._stop_event.set()
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        if self.backend == "sounddevice":
+            try:
+                import sounddevice as sd
+
+                sd.stop()
+            except Exception:
+                pass
+
+    def reset_stop(self) -> None:
+        """Clear any prior stop signal before starting a new playback turn."""
+        self._stop_event.clear()
 
     def play_wav(self, wav_bytes: bytes) -> None:
-        if not wav_bytes:
+        if not wav_bytes or self._stop_event.is_set():
             return
 
         with self._thread_lock:
+            if self._stop_event.is_set():
+                return
             lock_fh = None
             try:
                 lock_fh = self._audio_lock_path.open("a+")
@@ -429,6 +456,8 @@ class AudioPlayer:
                 lock_fh = None
 
             try:
+                if self._stop_event.is_set():
+                    return
                 if self.backend == "sounddevice":
                     import numpy as np
                     import sounddevice as sd
@@ -451,12 +480,31 @@ class AudioPlayer:
                         cmd = [self.backend, str(tmp_path)]
                         if self.backend == "aplay":
                             cmd = ["aplay", "-q", str(tmp_path)]
-                        subprocess.run(
+                        proc = subprocess.Popen(
                             cmd,
-                            check=False,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                         )
+                        with self._proc_lock:
+                            self._active_proc = proc
+                        try:
+                            while proc.poll() is None:
+                                if self._stop_event.is_set():
+                                    proc.terminate()
+                                    break
+                                try:
+                                    proc.wait(timeout=0.05)
+                                except subprocess.TimeoutExpired:
+                                    continue
+                        finally:
+                            with self._proc_lock:
+                                if self._active_proc is proc:
+                                    self._active_proc = None
+                            if proc.poll() is None:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
                     finally:
                         tmp_path.unlink(missing_ok=True)
                     return

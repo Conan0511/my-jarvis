@@ -27,7 +27,7 @@ from myjarvis.skills.catalog import SkillCatalog
 from myjarvis.tools.fastpath import polish_fastpath_reply, try_fastpath_command
 from myjarvis.traces.logger import TraceLogger, extract_tool_calls
 from myjarvis.voice.audio import AudioPlayer, AudioRecorder
-from myjarvis.voice.hold import wait_for_hold_and_release
+from myjarvis.voice.hold import SpeechInterruptMonitor, wait_for_hold_and_release
 from myjarvis.voice.stt import HybridSTT, LocalWhisperSTT, SpeechToText, build_stt
 from myjarvis.voice.tts import (
     LocalTTS,
@@ -109,6 +109,31 @@ class VoiceAssistantLoop:
         self.on_text_delta = on_text_delta
         self._resolved_voice_model: str | None = None
         self._in_followup_window: bool = False
+        self._speech_interrupted = threading.Event()
+        self._active_speech_q: SpeechQueue | None = None
+        self._barge_in_pending: bool = False
+
+    def stop_speaking(self) -> None:
+        """Immediately silence ongoing TTS playback and cancel any queued sentences."""
+        self._speech_interrupted.set()
+        sq = self._active_speech_q
+        if sq is not None:
+            sq.stop()
+        stop_fn = getattr(self.tts, "stop", None)
+        if callable(stop_fn):
+            stop_fn()
+        player_stop = getattr(self.player, "stop", None)
+        if callable(player_stop):
+            player_stop()
+
+    def _reset_speech_interrupt(self) -> None:
+        self._speech_interrupted.clear()
+        reset_fn = getattr(self.tts, "reset", None)
+        if callable(reset_fn):
+            reset_fn()
+        player_reset = getattr(self.player, "reset_stop", None)
+        if callable(player_reset):
+            player_reset()
 
     async def _get_voice_model_name(self) -> str:
         if self._resolved_voice_model is None:
@@ -156,6 +181,8 @@ class VoiceAssistantLoop:
         cleaned = transcript.strip()
         if not cleaned:
             raise ValueError("Empty voice transcript.")
+
+        self._reset_speech_interrupt()
 
         if self.on_transcript is not None:
             self.on_transcript(cleaned)
@@ -302,6 +329,7 @@ class VoiceAssistantLoop:
             )
             splitter = SentenceStreamSplitter() if use_stream_tts else None
             speech_q = SpeechQueue(self.tts) if use_stream_tts else None
+            self._active_speech_q = speech_q
             chunks: list[str] = []
             try:
                 async with agent.run_stream(
@@ -312,14 +340,21 @@ class VoiceAssistantLoop:
                     toolsets=mcp_toolsets or None,
                 ) as result:
                     async for delta in result.stream_text(delta=True):
+                        if self._speech_interrupted.is_set():
+                            break
                         chunks.append(delta)
                         if self.on_text_delta is not None:
                             self.on_text_delta(delta)
                         if splitter is not None and speech_q is not None:
                             for sentence in splitter.push(delta):
-                                speech_q.enqueue(sentence)
+                                if not self._speech_interrupted.is_set():
+                                    speech_q.enqueue(sentence)
 
-                    if splitter is not None and speech_q is not None:
+                    if (
+                        not self._speech_interrupted.is_set()
+                        and splitter is not None
+                        and speech_q is not None
+                    ):
                         leftover = splitter.flush()
                         if leftover:
                             speech_q.enqueue(leftover)
@@ -328,6 +363,8 @@ class VoiceAssistantLoop:
             finally:
                 if speech_q is not None:
                     speech_q.finish_and_wait()
+                if self._active_speech_q is speech_q:
+                    self._active_speech_q = None
 
         started = time.perf_counter()
         try:
@@ -461,6 +498,9 @@ class VoiceAssistantLoop:
         hold_key = key or self.config.voice.hold_key
         captured: list[bytes] = []
         rec_thread: list[threading.Thread] = []
+        already_held = self._barge_in_pending
+        self._barge_in_pending = False
+        self._reset_speech_interrupt()
 
         def _on_press() -> threading.Event:
             stop_event = threading.Event()
@@ -479,8 +519,13 @@ class VoiceAssistantLoop:
             rec_thread.append(t)
             return stop_event
 
-        self.on_status(f"Hold [{hold_key.upper()}] to speak, release to send (press 'q' to quit)...")
-        completed = wait_for_hold_and_release(key=hold_key, on_press=_on_press)
+        if not already_held:
+            self.on_status(
+                f"Hold [{hold_key.upper()}] to speak • while Jarvis talks: press [ESC]/[S] to silence or hold [{hold_key.upper()}] to interrupt • [q] quit"
+            )
+        completed = wait_for_hold_and_release(
+            key=hold_key, on_press=_on_press, already_pressed=already_held
+        )
         if rec_thread:
             rec_thread[0].join(timeout=3.0)
 
@@ -489,7 +534,16 @@ class VoiceAssistantLoop:
 
         self.player.play_chime(freq_hz=520.0)
         pcm_bytes = captured[0] if captured else b""
-        turn = await self.process_pcm_turn(pcm_bytes)
+
+        def _on_barge_in() -> None:
+            self.stop_speaking()
+            self.on_status("\n[Interrupted — ready for your next command]")
+
+        with SpeechInterruptMonitor(key=hold_key, on_interrupt=_on_barge_in) as monitor:
+            turn = await self.process_pcm_turn(pcm_bytes)
+
+        if monitor.barge_in_held:
+            self._barge_in_pending = True
         return True, turn
 
     async def listen_once(self, *, require_wake_word: bool = False) -> VoiceTurnResult | None:

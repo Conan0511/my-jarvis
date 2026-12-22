@@ -85,8 +85,9 @@ class SpeechQueue:
     def __init__(self, tts: TextToSpeech) -> None:
         self._tts = tts
         self._q: queue.Queue[str | None] = queue.Queue()
-        self._thread = threading.Thread(target=self._worker, daemon=True)
         self._closed = False
+        self._cancelled = False
+        self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
     def _worker(self) -> None:
@@ -95,15 +96,32 @@ class SpeechQueue:
             try:
                 if item is None:
                     return
-                self._tts.speak(item)
+                if not self._cancelled:
+                    self._tts.speak(item)
             except Exception:
                 pass
             finally:
                 self._q.task_done()
 
     def enqueue(self, text: str) -> None:
-        if not self._closed and text.strip():
+        if not self._closed and not self._cancelled and text.strip():
             self._q.put(text)
+
+    def stop(self) -> None:
+        """Immediately halt current speech and discard any remaining queued sentences."""
+        self._cancelled = True
+        while True:
+            try:
+                item = self._q.get_nowait()
+                self._q.task_done()
+                if item is None:
+                    self._q.put(None)
+                    break
+            except queue.Empty:
+                break
+        stop_fn = getattr(self._tts, "stop", None)
+        if callable(stop_fn):
+            stop_fn()
 
     def finish_and_wait(self) -> None:
         if not self._closed:
@@ -245,6 +263,28 @@ class LocalTTS:
         self.tts_backend = (tts_backend or "auto").strip().lower()
         self.edge_voice = edge_voice
         self._piper = None
+        self._cancel_event = threading.Event()
+        self._fallback_proc: subprocess.Popen | None = None
+
+    def stop(self) -> None:
+        """Immediately interrupt any ongoing synthesis or audio playback."""
+        self._cancel_event.set()
+        stop_fn = getattr(self.player, "stop", None)
+        if callable(stop_fn):
+            stop_fn()
+        proc = self._fallback_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def reset(self) -> None:
+        """Re-enable playback before starting a new assistant turn."""
+        self._cancel_event.clear()
+        reset_fn = getattr(self.player, "reset_stop", None)
+        if callable(reset_fn):
+            reset_fn()
 
     def _has_local_piper(self) -> bool:
         onnx_path, _ = piper_voice_paths(self.voices_dir, self.piper_voice)
@@ -295,6 +335,8 @@ class LocalTTS:
         return buf.getvalue()
 
     def speak(self, text: str) -> None:
+        if self._cancel_event.is_set():
+            return
         spoken = clean_text_for_speech(text)
         if not spoken:
             return
@@ -302,19 +344,29 @@ class LocalTTS:
         if self.tts_backend in {"auto", "edge"} and _edge_tts_available():
             try:
                 wav_bytes = _synthesize_edge_tts_wav(spoken, voice=self.edge_voice)
+                if self._cancel_event.is_set():
+                    return
                 self.player.play_wav(wav_bytes)
                 return
             except Exception:
+                if self._cancel_event.is_set():
+                    return
                 # Seamlessly fall back to offline British Piper when offline or rate-limited
                 pass
 
+        if self._cancel_event.is_set():
+            return
         onnx_path, _ = piper_voice_paths(self.voices_dir, self.piper_voice)
         if onnx_path.is_file():
             try:
                 wav_bytes = self._synthesize_piper_wav(spoken)
+                if self._cancel_event.is_set():
+                    return
                 self.player.play_wav(wav_bytes)
                 return
             except Exception:
+                if self._cancel_event.is_set():
+                    return
                 # Fall through to OS TTS if Piper synthesis fails
                 pass
 
@@ -323,13 +375,27 @@ class LocalTTS:
             ["spd-say", "--wait", spoken],
             ["espeak", spoken],
         ):
+            if self._cancel_event.is_set():
+                return
             if shutil.which(cmd[0]):
-                subprocess.run(
+                proc = subprocess.Popen(
                     cmd,
-                    check=False,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
+                self._fallback_proc = proc
+                try:
+                    while proc.poll() is None:
+                        if self._cancel_event.is_set():
+                            proc.terminate()
+                            break
+                        try:
+                            proc.wait(timeout=0.05)
+                        except subprocess.TimeoutExpired:
+                            continue
+                finally:
+                    if self._fallback_proc is proc:
+                        self._fallback_proc = None
                 return
 
 

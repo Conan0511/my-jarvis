@@ -569,6 +569,40 @@ async def test_edge_tts_works_inside_running_asyncio_event_loop(monkeypatch) -> 
     assert wav == b"WAV:FAKE_MP3"
 
 
+def test_speech_queue_and_tts_stop_immediately_cancels_queued_sentences() -> None:
+    import time
+
+    started_first = threading.Event()
+    stopped_called = threading.Event()
+    spoken: list[str] = []
+
+    class _SlowInterruptibleTTS:
+        def speak(self, text: str) -> None:
+            spoken.append(text)
+            started_first.set()
+            # Simulate speaking until interrupted
+            stopped_called.wait(timeout=1.5)
+
+        def stop(self) -> None:
+            stopped_called.set()
+
+    sq = SpeechQueue(_SlowInterruptibleTTS())
+    sq.enqueue("First sentence that gets interrupted.")
+    sq.enqueue("Second sentence should never be spoken.")
+    sq.enqueue("Third sentence should never be spoken.")
+
+    assert started_first.wait(timeout=1.0)
+    t0 = time.perf_counter()
+    sq.stop()
+    sq.finish_and_wait()
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+
+    assert stopped_called.is_set()
+    assert spoken == ["First sentence that gets interrupted."]
+    assert elapsed_ms < 500
+
+
+
 
 
 

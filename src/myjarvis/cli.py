@@ -1228,7 +1228,7 @@ def voice(
     )
 
     trigger_hint = (
-        f"Hold [bold]{hold_key.upper()}[/bold] while speaking, release when done • [bold]q[/bold] or Ctrl+C to stop"
+        f"Hold [bold]{hold_key.upper()}[/bold] to speak (or barge-in while talking) • [bold]ESC[/bold]/[bold]S[/bold] stop talking • [bold]q[/bold] quit"
         if effective_mode == "hold"
         else f"Hands-free wake phrase: [bold]{cfg.voice.wake_word.replace('_', ' ')}[/bold] (local gate, 0 idle API calls) • [bold]Ctrl+C[/bold] to stop"
     )
