@@ -173,23 +173,23 @@ async def test_voice_loop_wake_word_single_breath_and_two_step(tmp_path: Path) -
     assert tts1.spoken == ["Hello Conan!"]
     assert len(player1.chimes) == 1
 
-    # 2. Two-step wake phrase ("Hey Jarvis") then follow-up command ("What is 2+2?")
+    # 2. Two-step wake phrase ("Hey Jarvis") then follow-up command ("What is the capital of France?")
     tts2 = _FakeTTS()
     loop2 = VoiceAssistantLoop(
         cfg,
         db,
         session_id="voice-test",
-        injected_model=TestModel(call_tools=[], custom_output_text="It is 4."),
+        injected_model=TestModel(call_tools=[], custom_output_text="It is Paris."),
         recorder=_FakeRecorder([fake_audio, fake_audio]),  # type: ignore[arg-type]
         player=_FakePlayer(),  # type: ignore[arg-type]
-        stt=_FakeSTT(["Hey Jarvis.", "What is 2+2?"]),
+        stt=_FakeSTT(["Hey Jarvis.", "What is the capital of France?"]),
         tts=tts2,
     )
     turn2 = await loop2.listen_once(require_wake_word=True)
     assert turn2 is not None
-    assert turn2.transcript == "What is 2+2?"
-    assert turn2.response == "It is 4."
-    assert tts2.spoken == ["It is 4."]
+    assert turn2.transcript == "What is the capital of France?"
+    assert turn2.response == "It is Paris."
+    assert tts2.spoken == ["It is Paris."]
 
     # Verify session persistence & traces recorded across both voice turns
     saved_msgs = SessionStore(db).load_messages("voice-test")
@@ -600,6 +600,45 @@ def test_speech_queue_and_tts_stop_immediately_cancels_queued_sentences() -> Non
     assert stopped_called.is_set()
     assert spoken == ["First sentence that gets interrupted."]
     assert elapsed_ms < 500
+
+
+def test_tts_wav_cache_and_pipelined_speech_queue(tmp_path: Path, monkeypatch) -> None:
+    from myjarvis.voice import tts as tts_mod
+
+    synth_calls: list[str] = []
+    played: list[bytes] = []
+
+    class _FakePlayer:
+        def play_wav(self, wav_bytes: bytes) -> None:
+            played.append(wav_bytes)
+
+    monkeypatch.setattr(tts_mod, "_edge_tts_available", lambda: True)
+    monkeypatch.setattr(
+        tts_mod,
+        "_synthesize_edge_tts_wav",
+        lambda text, voice="": (synth_calls.append(text) or f"WAV:{text}".encode()),
+    )
+
+    engine = tts_mod.LocalTTS(
+        piper_voice="en_GB-alan-medium",
+        voices_dir=tmp_path,
+        player=_FakePlayer(),
+        tts_backend="auto",
+        edge_voice="en-GB-RyanNeural",
+    )
+    # First call synthesizes; second identical call hits LRU cache (0 network calls!)
+    engine.speak("Right away, sir.")
+    engine.speak("Right away, sir.")
+    assert synth_calls == ["Right away, sir."]
+    assert len(played) == 2
+
+    # Pipelined SpeechQueue pre-synthesizes and plays sentences in order
+    sq = SpeechQueue(engine)
+    sq.enqueue("First sentence.")
+    sq.enqueue("Second sentence.")
+    sq.finish_and_wait()
+    assert played[-2:] == [b"WAV:First sentence.", b"WAV:Second sentence."]
+
 
 
 

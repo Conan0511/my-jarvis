@@ -406,6 +406,18 @@ def test_gnome_clocks_alarm_and_timer_tools_and_fastpath(monkeypatch) -> None:
     assert r_rel_alarm is not None and r_rel_alarm.tool_name == "set_alarm"
     assert "in your Clock app." in r_rel_alarm.response
 
+    # Instant safe math & top-processes fast-path
+    r_pct = try_fastpath_command("What is 15% of 2400?", cfg)
+    assert r_pct is not None and r_pct.tool_name == "calculate" and "360" in r_pct.response
+
+    r_mul = try_fastpath_command("What's 48 times 12?", cfg)
+    assert r_mul is not None and r_mul.tool_name == "calculate" and "576" in r_mul.response
+
+    monkeypatch.setattr(desktop, "get_top_processes", lambda limit=5: f"Top memory-using processes (limit={limit})")
+    r_procs = try_fastpath_command("What's slowing down my laptop?", cfg)
+    assert r_procs is not None and r_procs.tool_name == "get_top_processes"
+    assert "Top memory-using processes" in r_procs.response
+
 
 
 

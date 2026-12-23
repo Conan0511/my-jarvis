@@ -128,13 +128,33 @@ def select_tool_groups(
     mode = tool_mode.strip().lower()
     if mode == "none":
         return set()
-    if mode == "all" or pinned_skill or route_target == "cloud":
+    if mode == "all" or pinned_skill:
         return set(ALL_TOOL_GROUPS)
 
     matched: set[str] = set()
     for group, pattern in _GROUP_PATTERNS.items():
         if pattern.search(prompt):
             matched.add(group)
+
+    # Cloud route speed + smartness optimization:
+    # - Purely factual/conversational prompts with no tool cues and no recent tool context
+    #   skip sending 20+ tool schemas (~85% fewer input tokens -> much faster first token!).
+    # - Any tool cue OR short follow-up ("Please set one.", "Delete those.") gets ALL tool groups
+    #   so multi-step & follow-up tool calls NEVER hit "No tools available".
+    if route_target == "cloud":
+        if matched:
+            return set(ALL_TOOL_GROUPS)
+        # Check if prompt is a short follow-up or imperative action referring to prior context
+        is_short_followup = len(prompt.strip()) <= 65
+        if is_short_followup and recent_history:
+            return set(ALL_TOOL_GROUPS)
+        if re.search(
+            r"\b(do it|set it|set one|delete|remove|cancel|open|close|play|stop|turn|check|show|list|find|save|remember|remind|search|send)\b",
+            prompt,
+            re.IGNORECASE,
+        ):
+            return set(ALL_TOOL_GROUPS)
+        return set()
 
     # Short follow-up on local CPU (e.g. "Please set one.", "Yes, delete those.") -> inherit
     # relevant tool groups from the immediately preceding user message.

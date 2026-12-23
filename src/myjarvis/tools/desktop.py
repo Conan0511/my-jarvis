@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ast
+import concurrent.futures
+import operator
 import os
 import re
 import shutil
@@ -270,13 +273,22 @@ def control_volume(action: str, level: int | None = None) -> str:
     return "No volume controller (wpctl or pactl) is available on this system."
 
 
+_APP_CATALOG_CACHE: dict[tuple[Path, ...], tuple[float, dict[str, tuple[str, str]]]] = {}
+
+
 def discover_desktop_apps(
     dirs: tuple[Path, ...] = DESKTOP_APP_DIRS,
 ) -> dict[str, tuple[str, str]]:
     """
-    Scan standard .desktop directories.
+    Scan standard .desktop directories (cached for 60s to avoid repeated disk walks).
     Returns mapping of lowercase lookup keys -> (display_name, desktop_id).
     """
+    now = time.monotonic()
+    if dirs == DESKTOP_APP_DIRS:
+        cached = _APP_CATALOG_CACHE.get(dirs)
+        if cached is not None and (now - cached[0]) < 60.0:
+            return cached[1]
+
     catalog: dict[str, tuple[str, str]] = {}
     for directory in dirs:
         if not directory.is_dir():
@@ -293,6 +305,8 @@ def discover_desktop_apps(
                 continue
             for key in (desktop_id.lower(), display_name.lower()):
                 catalog.setdefault(key, (display_name, desktop_id))
+    if dirs == DESKTOP_APP_DIRS:
+        _APP_CATALOG_CACHE[dirs] = (now, catalog)
     return catalog
 
 
@@ -698,14 +712,23 @@ def _resolve_spotify_via_genius(query: str, timeout: float = 4.0) -> tuple[str, 
     return None
 
 
-def _canonicalize_song_query(query: str, timeout: float = 3.5) -> tuple[str, str] | None:
+_CANON_SONG_CACHE: dict[str, tuple[str, str] | None] = {}
+_SPOTIFY_TRACK_CACHE: dict[str, tuple[str, str] | None] = {}
+
+
+def _canonicalize_song_query(query: str, timeout: float = 2.5) -> tuple[str, str] | None:
     """
-    Use free zero-auth iTunes / Deezer fuzzy search to fix phonetic voice misspellings
+    Use free zero-auth iTunes / Deezer fuzzy search (cached) to fix phonetic voice misspellings
     (e.g. 'The Beginning by Flood Mangoes' -> ('The Beginning', 'Flawed Mangoes')).
     """
     cleaned = re.sub(r"\s+", " ", query.strip())
     if not cleaned:
         return None
+    cache_key = cleaned.lower()
+    if cache_key in _CANON_SONG_CACHE:
+        return _CANON_SONG_CACHE[cache_key]
+
+    result: tuple[str, str] | None = None
     try:
         resp = httpx.get(
             "https://itunes.apple.com/search",
@@ -718,44 +741,64 @@ def _canonicalize_song_query(query: str, timeout: float = 3.5) -> tuple[str, str
                 track = str(results[0].get("trackName") or "").strip()
                 artist = str(results[0].get("artistName") or "").strip()
                 if track and artist:
-                    return track, artist
+                    result = (track, artist)
     except Exception:
         pass
-    try:
-        resp = httpx.get(
-            "https://api.deezer.com/search",
-            params={"q": cleaned, "limit": 1},
-            timeout=timeout,
-        )
-        if resp.status_code == 200:
-            items = resp.json().get("data", [])
-            if items:
-                track = str(items[0].get("title") or "").strip()
-                artist = str(items[0].get("artist", {}).get("name") or "").strip()
-                if track and artist:
-                    return track, artist
-    except Exception:
-        pass
-    return None
+    if result is None:
+        try:
+            resp = httpx.get(
+                "https://api.deezer.com/search",
+                params={"q": cleaned, "limit": 1},
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                items = resp.json().get("data", [])
+                if items:
+                    track = str(items[0].get("title") or "").strip()
+                    artist = str(items[0].get("artist", {}).get("name") or "").strip()
+                    if track and artist:
+                        result = (track, artist)
+        except Exception:
+            pass
+
+    if len(_CANON_SONG_CACHE) >= 128:
+        _CANON_SONG_CACHE.pop(next(iter(_CANON_SONG_CACHE)))
+    _CANON_SONG_CACHE[cache_key] = result
+    return result
 
 
 def _resolve_spotify_track(query: str) -> tuple[str, str] | None:
-    """Resolve a spoken song query to `(spotify:track:<id>, display_label)` with fuzzy spelling repair."""
-    # First try official Spotify Web API if configured (handles 100% of catalog + fuzzy typos)
+    """Resolve a spoken song query to `(spotify:track:<id>, display_label)` in parallel with caching."""
+    cache_key = query.strip().lower()
+    if cache_key in _SPOTIFY_TRACK_CACHE:
+        return _SPOTIFY_TRACK_CACHE[cache_key]
+
+    # 1. Official Spotify Web API first if configured (~150ms, 100% catalog + fuzzy)
     hit = _resolve_spotify_via_web_api(query)
     if hit is not None:
+        _SPOTIFY_TRACK_CACHE[cache_key] = hit
         return hit
 
-    # Repair phonetic misspellings (e.g. 'Flood Mangoes' -> 'Flawed Mangoes') before lookup
-    canon = _canonicalize_song_query(query)
+    # 2. Run iTunes fuzzy autocorrect & Genius raw lookup concurrently to cut wait time in half
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_canon = pool.submit(_canonicalize_song_query, query)
+        f_genius_raw = pool.submit(_resolve_spotify_via_genius, query, 2.8)
+        raw_hit = f_genius_raw.result()
+        if raw_hit is not None:
+            _SPOTIFY_TRACK_CACHE[cache_key] = raw_hit
+            return raw_hit
+        canon = f_canon.result()
+
     if canon is not None:
         canon_q = f"{canon[0]} {canon[1]}"
-        if canon_q.lower() != query.strip().lower():
-            hit = _resolve_spotify_via_web_api(canon_q) or _resolve_spotify_via_genius(canon_q)
+        if canon_q.lower() != cache_key:
+            hit = _resolve_spotify_via_web_api(canon_q) or _resolve_spotify_via_genius(canon_q, 2.8)
             if hit is not None:
+                _SPOTIFY_TRACK_CACHE[cache_key] = hit
                 return hit
 
-    return _resolve_spotify_via_genius(query)
+    _SPOTIFY_TRACK_CACHE[cache_key] = None
+    return None
 
 
 def _is_spotify_mpris_active() -> bool:
@@ -1552,4 +1595,72 @@ def set_timer(duration_str: str, *, label: str = "Timer") -> str:
         human_parts.append(f"{secs}s")
     pretty = " ".join(human_parts)
     return f"Timer '{safe_label}' set for {pretty}."
+
+
+_SAFE_MATH_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def safe_calculate(expression: str) -> str | None:
+    """
+    Safely evaluate spoken or typed arithmetic expressions (e.g. '15% of 2400', '48 times 12', '(120 + 80) / 4').
+    Returns a clean formatted answer or None if not a pure math expression.
+    """
+    text = expression.strip().lower()
+    if not text or len(text) > 120:
+        return None
+
+    # Handle "X% of Y" / "X percent of Y"
+    pct_m = re.fullmatch(
+        r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\s+(\d+(?:\.\d+)?)",
+        text,
+    )
+    if pct_m:
+        val = (float(pct_m.group(1)) / 100.0) * float(pct_m.group(2))
+        formatted = f"{int(val):,}" if val.is_integer() else f"{val:,.4f}".rstrip("0").rstrip(".")
+        return f"{pct_m.group(1)}% of {pct_m.group(2)} is {formatted}."
+
+    norm = text.replace(",", "")
+    norm = re.sub(r"\b(?:plus)\b", "+", norm)
+    norm = re.sub(r"\b(?:minus)\b", "-", norm)
+    norm = re.sub(r"\b(?:times|multiplied by)\b", "*", norm)
+    norm = re.sub(r"\b(?:divided by|over)\b", "/", norm)
+    norm = re.sub(r"\b(?:to the power of)\b", "**", norm)
+    norm = norm.replace("×", "*").replace("÷", "/").replace("^", "**")
+
+    if not re.fullmatch(r"[\d\s.+\-*/()%]+", norm) or not re.search(r"[+\-*/]", norm):
+        return None
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_MATH_OPS:
+            return _SAFE_MATH_OPS[type(node.op)](_eval(node.operand))
+        if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_MATH_OPS:
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("Exponent too large")
+            return _SAFE_MATH_OPS[type(node.op)](left, right)
+        raise ValueError("Unsupported math expression")
+
+    try:
+        tree = ast.parse(norm, mode="eval")
+        ans = _eval(tree)
+    except Exception:
+        return None
+
+    formatted = f"{int(ans):,}" if ans.is_integer() else f"{ans:,.4f}".rstrip("0").rstrip(".")
+    return f"The answer is {formatted}."
 

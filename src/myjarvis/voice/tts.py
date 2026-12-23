@@ -80,17 +80,31 @@ class SentenceStreamSplitter:
 
 
 class SpeechQueue:
-    """Speaks sentences sequentially on a background thread while the LLM keeps streaming."""
+    """
+    Pipelined sentence-streaming speech queue.
+
+    Pre-synthesizes upcoming sentences in parallel while the current sentence is playing
+    through the speakers, eliminating multi-second dead silences between sentences.
+    """
 
     def __init__(self, tts: TextToSpeech) -> None:
         self._tts = tts
         self._q: queue.Queue[str | None] = queue.Queue()
+        self._audio_q: queue.Queue[tuple[str, bytes | None] | None] = queue.Queue(maxsize=4)
         self._closed = False
         self._cancelled = False
-        self._thread = threading.Thread(target=self._worker, daemon=True)
-        self._thread.start()
+        self._can_prefetch = callable(getattr(tts, "synthesize_wav", None)) and hasattr(tts, "player")
+        if self._can_prefetch:
+            self._synth_thread = threading.Thread(target=self._synth_worker, daemon=True)
+            self._play_thread = threading.Thread(target=self._play_worker, daemon=True)
+            self._synth_thread.start()
+            self._play_thread.start()
+        else:
+            self._synth_thread = None
+            self._play_thread = threading.Thread(target=self._simple_worker, daemon=True)
+            self._play_thread.start()
 
-    def _worker(self) -> None:
+    def _simple_worker(self) -> None:
         while True:
             item = self._q.get()
             try:
@@ -103,6 +117,45 @@ class SpeechQueue:
             finally:
                 self._q.task_done()
 
+    def _synth_worker(self) -> None:
+        synth_fn = getattr(self._tts, "synthesize_wav")
+        while True:
+            item = self._q.get()
+            try:
+                if item is None:
+                    self._audio_q.put(None)
+                    return
+                if self._cancelled:
+                    continue
+                wav: bytes | None = None
+                try:
+                    wav = synth_fn(item)
+                except Exception:
+                    wav = None
+                if not self._cancelled:
+                    self._audio_q.put((item, wav))
+            finally:
+                self._q.task_done()
+
+    def _play_worker(self) -> None:
+        player = getattr(self._tts, "player")
+        while True:
+            entry = self._audio_q.get()
+            try:
+                if entry is None:
+                    return
+                if self._cancelled:
+                    continue
+                text, wav = entry
+                if wav:
+                    player.play_wav(wav)
+                else:
+                    self._tts.speak(text)
+            except Exception:
+                pass
+            finally:
+                self._audio_q.task_done()
+
     def enqueue(self, text: str) -> None:
         if not self._closed and not self._cancelled and text.strip():
             self._q.put(text)
@@ -110,15 +163,16 @@ class SpeechQueue:
     def stop(self) -> None:
         """Immediately halt current speech and discard any remaining queued sentences."""
         self._cancelled = True
-        while True:
-            try:
-                item = self._q.get_nowait()
-                self._q.task_done()
-                if item is None:
-                    self._q.put(None)
+        for q in (self._q, self._audio_q):
+            while True:
+                try:
+                    item = q.get_nowait()
+                    q.task_done()
+                    if item is None:
+                        q.put(None)
+                        break
+                except queue.Empty:
                     break
-            except queue.Empty:
-                break
         stop_fn = getattr(self._tts, "stop", None)
         if callable(stop_fn):
             stop_fn()
@@ -127,7 +181,9 @@ class SpeechQueue:
         if not self._closed:
             self._closed = True
             self._q.put(None)
-        self._thread.join()
+        if self._synth_thread is not None:
+            self._synth_thread.join()
+        self._play_thread.join()
 
 
 def piper_voice_paths(voices_dir: Path, voice_name: str) -> tuple[Path, Path]:
@@ -265,6 +321,8 @@ class LocalTTS:
         self._piper = None
         self._cancel_event = threading.Event()
         self._fallback_proc: subprocess.Popen | None = None
+        self._wav_cache: dict[tuple[str, str], bytes] = {}
+        self._cache_lock = threading.Lock()
 
     def stop(self) -> None:
         """Immediately interrupt any ongoing synthesis or audio playback."""
@@ -334,6 +392,44 @@ class LocalTTS:
             self._piper.synthesize_wav(text, wf)
         return buf.getvalue()
 
+    def synthesize_wav(self, text: str) -> bytes | None:
+        """Synthesize `text` to WAV bytes (with LRU cache for instant repeat confirmations)."""
+        if self._cancel_event.is_set():
+            return None
+        spoken = clean_text_for_speech(text)
+        if not spoken:
+            return None
+
+        cache_key = (f"{self.tts_backend}:{self.edge_voice}:{self.piper_voice}", spoken)
+        with self._cache_lock:
+            cached = self._wav_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        wav_bytes: bytes | None = None
+        if self.tts_backend in {"auto", "edge"} and _edge_tts_available():
+            try:
+                wav_bytes = _synthesize_edge_tts_wav(spoken, voice=self.edge_voice)
+            except Exception:
+                if self._cancel_event.is_set():
+                    return None
+                wav_bytes = None
+
+        if wav_bytes is None and not self._cancel_event.is_set():
+            onnx_path, _ = piper_voice_paths(self.voices_dir, self.piper_voice)
+            if onnx_path.is_file():
+                try:
+                    wav_bytes = self._synthesize_piper_wav(spoken)
+                except Exception:
+                    wav_bytes = None
+
+        if wav_bytes is not None and len(spoken) <= 180:
+            with self._cache_lock:
+                if len(self._wav_cache) >= 64:
+                    self._wav_cache.pop(next(iter(self._wav_cache)))
+                self._wav_cache[cache_key] = wav_bytes
+        return wav_bytes
+
     def speak(self, text: str) -> None:
         if self._cancel_event.is_set():
             return
@@ -341,34 +437,11 @@ class LocalTTS:
         if not spoken:
             return
 
-        if self.tts_backend in {"auto", "edge"} and _edge_tts_available():
-            try:
-                wav_bytes = _synthesize_edge_tts_wav(spoken, voice=self.edge_voice)
-                if self._cancel_event.is_set():
-                    return
+        wav_bytes = self.synthesize_wav(spoken)
+        if wav_bytes is not None:
+            if not self._cancel_event.is_set():
                 self.player.play_wav(wav_bytes)
-                return
-            except Exception:
-                if self._cancel_event.is_set():
-                    return
-                # Seamlessly fall back to offline British Piper when offline or rate-limited
-                pass
-
-        if self._cancel_event.is_set():
             return
-        onnx_path, _ = piper_voice_paths(self.voices_dir, self.piper_voice)
-        if onnx_path.is_file():
-            try:
-                wav_bytes = self._synthesize_piper_wav(spoken)
-                if self._cancel_event.is_set():
-                    return
-                self.player.play_wav(wav_bytes)
-                return
-            except Exception:
-                if self._cancel_event.is_set():
-                    return
-                # Fall through to OS TTS if Piper synthesis fails
-                pass
 
         for cmd in (
             ["espeak-ng", spoken],

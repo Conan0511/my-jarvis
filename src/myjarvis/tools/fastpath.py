@@ -175,6 +175,17 @@ _CLIPBOARD_READ_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TOP_PROCS_RE = re.compile(
+    r"^(?:(?:show|list|check|get)\s+(?:my\s+)?(?:top\s+)?(?:running\s+)?(?:processes|apps|memory\s+hogs)|"
+    r"what(?:'s| is)\s+(?:slowing\s+down\s+(?:my\s+)?(?:laptop|device|computer|pc)|using\s+(?:my\s+|the\s+most\s+)?(?:ram|memory|cpu)))[.!?]*$",
+    re.IGNORECASE,
+)
+
+_MATH_RE = re.compile(
+    r"^(?:what(?:'s| is)|calculate|compute|solve)\s+(.+?)[.!?]*$",
+    re.IGNORECASE,
+)
+
 _CLIPBOARD_WRITE_RE = re.compile(
     r"^(?:please\s+)?copy\s+(.+?)\s+to\s+(?:my\s+)?clipboard[.!?]*$",
     re.IGNORECASE,
@@ -218,9 +229,9 @@ def polish_fastpath_reply(tool_name: str, raw_response: str, config: JarvisConfi
 
     if low.startswith(_ERROR_PREFIXES):
         return f"My apologies{addr}. {text}"
-    if tool_name in {"get_system_status", "find_local_files", "list_alarms"}:
+    if tool_name in {"get_system_status", "find_local_files", "list_alarms", "get_top_processes"}:
         return f"Here you are{addr}:\n{text}"
-    if tool_name in {"get_now_playing", "get_current_time"}:
+    if tool_name in {"get_now_playing", "get_current_time", "calculate"}:
         return f"Of course{addr}. {text}"
     if tool_name in {"play_music", "open_application", "open_url", "open_in_app", "search_in_browser"}:
         return f"Right away{addr}. {text}"
@@ -269,13 +280,27 @@ def try_fastpath_command(prompt: str, config: JarvisConfig) -> FastPathResult | 
             response=desktop.control_volume(action),
         )
 
-    # 2. System status (battery, RAM, disk, CPU, Wi-Fi)
+    # 2. System status & top processes (battery, RAM, disk, CPU, Wi-Fi, top apps)
     if _STATUS_RE.match(text):
         return FastPathResult(
             tool_name="get_system_status",
             tool_args={},
             response=desktop.get_system_status(),
         )
+    if _TOP_PROCS_RE.match(text):
+        return FastPathResult(
+            tool_name="get_top_processes",
+            tool_args={"limit": 5},
+            response=desktop.get_top_processes(limit=5),
+        )
+    if m := _MATH_RE.match(text):
+        math_ans = desktop.safe_calculate(m.group(1))
+        if math_ans is not None:
+            return FastPathResult(
+                tool_name="calculate",
+                tool_args={"expression": m.group(1).strip()},
+                response=math_ans,
+            )
 
     # 3. Media controls (generic play/pause/next/previous/stop + play specific song + now playing)
     if _NOW_PLAYING_RE.match(text):

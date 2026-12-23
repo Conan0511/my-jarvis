@@ -35,7 +35,16 @@ def test_select_tool_groups_avoids_tools_on_casual_prompts() -> None:
     assert len(select_tool_groups("Hi", tool_mode="auto", pinned_skill="code-reviewer")) == len(
         ALL_TOOL_GROUPS
     )
-    # Cloud route ALWAYS receives full toolset so short follow-ups ("Please set one.") never lose tools
+    # Cloud route skips tool schemas for pure factual Q&A (faster TTFT) but attaches FULL
+    # toolset on any action cue or follow-up turn ("Please set one.").
+    assert (
+        select_tool_groups(
+            "Explain quantum entanglement in two clear sentences.",
+            tool_mode="auto",
+            route_target="cloud",
+        )
+        == set()
+    )
     assert select_tool_groups("Please set one.", tool_mode="auto", route_target="cloud") == set(
         ALL_TOOL_GROUPS
     )
@@ -43,6 +52,15 @@ def test_select_tool_groups_avoids_tools_on_casual_prompts() -> None:
     prev_hist = [ModelRequest(parts=[UserPromptPart(content="I didn't see any 2:00 AM alarm")])]
     assert "desktop_clock" in select_tool_groups(
         "Please set one.", tool_mode="auto", route_target="local", recent_history=prev_hist
+    )
+    assert (
+        select_tool_groups(
+            "Yes, do that for me",
+            tool_mode="auto",
+            route_target="cloud",
+            recent_history=prev_hist,
+        )
+        == set(ALL_TOOL_GROUPS)
     )
 
 
